@@ -273,6 +273,20 @@ Antes de activar una limpieza real:
 4. verificar que nunca apunta a `recorded/vk/` o `processed/vk/` sin un canal válido;
 5. probar con Twitch y VK simultáneamente.
 
+## Archivado a OneDrive con subcarpeta por fecha (11 sep 2026)
+
+Hallazgo durante la Etapa 3: el archivado a OneDrive **ya lo hacía el downloader** (`TWITCH_ARCHIVE_PROCESSED_ENABLED=true` + `TWITCH_ARCHIVE_PROCESSED_PATH` apuntando a una carpeta sincronizada), pero de forma plana. El usuario organizaba a mano el resultado en `AÑO/MM - MES/` (ej. `2026/09 - SEPTIEMBRE/`) y renombraba manualmente las copias VK con sufijo `_vk` (convención propia del usuario para su archivo, **no** relacionada con el prefijo interno `vk_` que usa el código para evitar colisiones — son dos cosas distintas y no se automatizó el renombrado, solo la carpeta por fecha).
+
+Se agregó `TWITCH_ARCHIVE_GROUP_BY_DATE` (default `false`, no rompe el comportamiento existente):
+
+- si es `true`, `archive_processed_file()` calcula `dated_archive_subfolder(present_date)` = `AÑO/MM - MES` (mismo criterio de nombres de mes en español que `upload-lives.sh`) y lo antepone a `TWITCH_ARCHIVE_PROCESSED_PATH`;
+- aplica igual a Twitch y VK, porque ambos comparten `archive_processed_file()` heredado;
+- si es `false`, el archivo cae plano como antes.
+
+Tests agregados en `test_vk_support.py` (31 → 34 casos): agrupación activada, agrupación desactivada (comportamiento anterior intacto), y la función `dated_archive_subfolder()` para ENERO/SEPTIEMBRE/DICIEMBRE.
+
+Pendiente que decida el usuario: si quiere reemplazar su renombrado manual `_vk` por el prefijo `vk_` que ya genera el código (ahorraría el paso manual), o mantenerlo como está.
+
 ## Flujo separado: subida al NAS y portadas
 
 `upload-lives.sh` toma MP4 ya terminados desde `/Users/gabriel/Lives/Upload`, deduce `AÑO/MM - MES` desde el prefijo `YYYYMMDD`, realiza un rsync reanudable a Piero y luego genera posters/previews remotos.
@@ -301,7 +315,7 @@ Todavía debe decidirse si `upload-lives.sh` seguirá siendo una herramienta man
 
 ## Pruebas existentes
 
-`test_vk_support.py` cubre actualmente 31 casos en cinco clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`):
+`test_vk_support.py` cubre actualmente 34 casos en cinco clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`):
 
 1. VK desactivado por defecto;
 2. derivación del nombre del canal y aislamiento de rutas;
@@ -333,7 +347,10 @@ Todavía debe decidirse si `upload-lives.sh` seguirá siendo una herramienta man
 28. un fallo de `run_ffmpeg_fix` preserva intacta la grabación original renombrada;
 29. una excepción no controlada en `_process_recording` se reporta por `background_processing_error` y no se propaga;
 30. `main()` con `VK_ENABLED=false` no crea ningún thread VK;
-31. `main()` con `VK_ENABLED=true` crea exactamente un thread daemon `vk-monitor-<canal>` además del flujo Twitch.
+31. `main()` con `VK_ENABLED=true` crea exactamente un thread daemon `vk-monitor-<canal>` además del flujo Twitch;
+32. `TWITCH_ARCHIVE_GROUP_BY_DATE=true` organiza el archivado en `AÑO/MM - MES` según la fecha del directo;
+33. `TWITCH_ARCHIVE_GROUP_BY_DATE=false` mantiene el archivado plano (comportamiento anterior);
+34. `dated_archive_subfolder()` calcula la carpeta correcta para ENERO, SEPTIEMBRE y DICIEMBRE.
 
 Ejecución:
 

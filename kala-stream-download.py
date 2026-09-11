@@ -27,6 +27,21 @@ INVALID_FS_CHARS = '<>:"/\\|?*'
 MAX_PATH_LEN = 240
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TELEGRAM_TEMPLATES_PATH = SCRIPT_DIR / "telegram_templates"
+SPANISH_MONTHS = (
+    "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
+    "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE",
+)
+
+
+def dated_archive_subfolder(present_date: str) -> Path:
+    """AÑO/MM - MES a partir de un present_date con formato YYYYMMDD.
+
+    Mismo criterio que usa upload-lives.sh para organizar el NAS de Piero,
+    para que ambos destinos (OneDrive y Piero) queden consistentes.
+    """
+    year = present_date[:4]
+    month = int(present_date[4:6])
+    return Path(year) / f"{present_date[4:6]} - {SPANISH_MONTHS[month - 1]}"
 
 
 DEFAULT_TELEGRAM_TEMPLATES = {
@@ -207,6 +222,7 @@ class Config:
     archive_processed_enabled: bool
     archive_processed_path: Path | None
     archive_processed_mode: str
+    archive_group_by_date: bool
     archive_public_url: str
     make_stream_folder: bool
     short_folder: bool
@@ -860,7 +876,7 @@ class TwitchRecorder:
                 processed_file_name=processed_file.name,
             )
         self.compress_processed_file(processed_file)
-        self.archive_processed_file(processed_file)
+        self.archive_processed_file(processed_file, present_date)
         self.start_post_stream_tasks(
             processed_dir,
             processed_name,
@@ -1150,11 +1166,13 @@ class TwitchRecorder:
             errors_only=True,
         )
 
-    def archive_processed_file(self, processed_file: Path) -> None:
+    def archive_processed_file(self, processed_file: Path, present_date: str) -> None:
         if not self.cfg.archive_processed_enabled or not self.cfg.archive_processed_path:
             return
 
         archive_root = self.cfg.archive_processed_path.expanduser().resolve()
+        if self.cfg.archive_group_by_date:
+            archive_root = archive_root / dated_archive_subfolder(present_date)
         archive_root.mkdir(parents=True, exist_ok=True)
 
         archive_target = self.make_safe_unique_file(archive_root / processed_file.name)
@@ -1689,6 +1707,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["copy", "move"],
     )
     parser.add_argument(
+        "--archive-group-by-date",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("TWITCH_ARCHIVE_GROUP_BY_DATE", False),
+        help="Organiza el archivado en <archive-processed-path>/AÑO/MM - MES según la fecha del directo.",
+    )
+    parser.add_argument(
         "--archive-public-url",
         default=os.getenv("TWITCH_ARCHIVE_PUBLIC_URL", ""),
         help="URL pública opcional para usar en templates de archivado.",
@@ -1876,6 +1900,7 @@ def build_config(args: argparse.Namespace) -> Config:
             else None
         ),
         archive_processed_mode=args.archive_processed_mode,
+        archive_group_by_date=args.archive_group_by_date,
         archive_public_url=args.archive_public_url,
         make_stream_folder=args.make_stream_folder,
         short_folder=args.short_folder,

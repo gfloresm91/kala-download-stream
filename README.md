@@ -91,6 +91,7 @@ TWITCH_COMPRESS_PROCESSED_SUFFIX=_compressed
 TWITCH_ARCHIVE_PROCESSED_ENABLED=false
 TWITCH_ARCHIVE_PROCESSED_PATH=
 TWITCH_ARCHIVE_PROCESSED_MODE=copy
+TWITCH_ARCHIVE_GROUP_BY_DATE=false
 TWITCH_ARCHIVE_PUBLIC_URL=
 TWITCH_MAKE_STREAM_FOLDER=false
 TWITCH_SHORT_FOLDER=false
@@ -280,6 +281,10 @@ Modo de traslado del archivo procesado:
 
 - `copy`: recomendado, deja el archivo original en `processed/`
 - `move`: mueve el archivo fuera de `processed/`
+
+`TWITCH_ARCHIVE_GROUP_BY_DATE`
+
+Si está en `true`, organiza el destino de archivado en subcarpetas `AÑO/MM - MES` según la fecha del directo (por ejemplo `2026/09 - SEPTIEMBRE/`), igual que el criterio que usa `upload-lives.sh` para el NAS de Piero. Si está en `false` (por defecto), el archivo cae directo en `TWITCH_ARCHIVE_PROCESSED_PATH` sin subcarpetas, que es el comportamiento anterior. Aplica tanto a grabaciones Twitch como VK; ambas comparten el mismo mes si coinciden en fecha.
 
 `TWITCH_ARCHIVE_PUBLIC_URL`
 

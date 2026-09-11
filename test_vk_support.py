@@ -429,11 +429,71 @@ class VkSupportTests(unittest.TestCase):
             processed_file = recorder.processed_root / "vk_20260809_clip.mp4"
             processed_file.write_bytes(b"data")
 
-            recorder.archive_processed_file(processed_file)
+            recorder.archive_processed_file(processed_file, "20260809")
 
             archived = archive_dir.resolve() / "vk_20260809_clip.mp4"
             self.assertTrue(archived.is_file())
             self.assertTrue(processed_file.is_file())
+
+    def test_archive_groups_by_date_when_enabled(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            archive_dir = Path(temp_dir) / "onedrive"
+            cfg = self.build_config(
+                temp_dir,
+                "--archive-processed-enabled",
+                "--archive-processed-path",
+                str(archive_dir),
+                "--archive-processed-mode",
+                "copy",
+                "--archive-group-by-date",
+                "--no-telegram-notify-post-tasks",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.processed_root.mkdir(parents=True, exist_ok=True)
+            processed_file = recorder.processed_root / "20260904_clip.mp4"
+            processed_file.write_bytes(b"data")
+
+            recorder.archive_processed_file(processed_file, "20260904")
+
+            archived = (
+                archive_dir.resolve() / "2026" / "09 - SEPTIEMBRE" / "20260904_clip.mp4"
+            )
+            self.assertTrue(archived.is_file())
+
+    def test_archive_stays_flat_when_group_by_date_is_disabled(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            archive_dir = Path(temp_dir) / "onedrive"
+            cfg = self.build_config(
+                temp_dir,
+                "--archive-processed-enabled",
+                "--archive-processed-path",
+                str(archive_dir),
+                "--archive-processed-mode",
+                "copy",
+                "--no-archive-group-by-date",
+                "--no-telegram-notify-post-tasks",
+            )
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.processed_root.mkdir(parents=True, exist_ok=True)
+            processed_file = recorder.processed_root / "20260904_clip.mp4"
+            processed_file.write_bytes(b"data")
+
+            recorder.archive_processed_file(processed_file, "20260904")
+
+            archived = archive_dir.resolve() / "20260904_clip.mp4"
+            self.assertTrue(archived.is_file())
+            self.assertFalse((archive_dir.resolve() / "2026").exists())
+
+    def test_dated_archive_subfolder_matches_upload_lives_convention(self) -> None:
+        cases = {
+            "20260101": Path("2026") / "01 - ENERO",
+            "20260904": Path("2026") / "09 - SEPTIEMBRE",
+            "20261231": Path("2026") / "12 - DICIEMBRE",
+        }
+        for present_date, expected in cases.items():
+            self.assertEqual(
+                downloader.dated_archive_subfolder(present_date), expected, msg=present_date
+            )
 
     def test_vk_notifications_stay_off_unless_both_flags_are_set(self) -> None:
         with TemporaryDirectory() as temp_dir:
