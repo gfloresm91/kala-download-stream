@@ -4,11 +4,12 @@
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Status-Stable-success)
 
-Script en Python para monitorear un canal de Twitch, grabar el directo con `streamlink` y procesar el archivo final con `ffmpeg`.
+Script en Python para monitorear Twitch y, opcionalmente, VK Video Live, grabar los directos con `streamlink` y procesar los archivos finales con `ffmpeg`.
 
 ## Qué hace
 
 - Detecta cuando un canal entra en vivo.
+- Puede monitorear y grabar Twitch y VK simultáneamente, aunque los canales tengan nombres diferentes.
 - Graba el stream en `recorded/<canal>/`.
 - Repara/copia el archivo final con `ffmpeg` hacia `processed/<canal>/` en background.
 - Puede descargar el chat del VOD con `tcd` cuando Twitch lo publica.
@@ -100,6 +101,18 @@ TWITCH_HLS_SEGMENTS_VOD=10
 TWITCH_DELETE_RECORDED_MODE=1
 TWITCH_REQUEST_TIMEOUT=15
 
+VK_ENABLED=false
+VK_STREAM_URL=https://live.vkvideo.ru/redbreake
+VK_CHANNEL_NAME=redbreake
+VK_QUALITY=best
+VK_REFRESH=5
+VK_REQUEST_TIMEOUT=10
+VK_HLS_SEGMENTS_LIVE=3
+VK_START_RETRY_DELAY=2
+VK_START_RETRY_MAX=5
+VK_OPEN_RETRY_ATTEMPTS=5
+VK_NOTIFICATIONS_ENABLED=false
+
 CLEANUP_STREAM_FILES_MIN_AGE_HOURS=24
 CLEANUP_STREAM_FILES_TARGETS=recorded,processed
 
@@ -157,11 +170,15 @@ Las opciones booleanas también se pueden desactivar por CLI usando `--no-*`, po
 ```text
 <root>/
 ├── recorded/
-│   └── <canal>/
-│       └── archivos temporales y VODs descargados
+│   ├── <canal-twitch>/
+│   │   └── archivos temporales y VODs descargados
+│   └── vk/
+│       └── <canal-vk>/
 └── processed/
-    └── <canal>/
-        └── videos finales y chats descargados
+    ├── <canal-twitch>/
+    │   └── videos finales y chats descargados
+    └── vk/
+        └── <canal-vk>/
 ```
 
 Si `TWITCH_MAKE_STREAM_FOLDER=true`, cada stream se guarda dentro de su propia carpeta en `processed/<canal>/`.
@@ -309,6 +326,8 @@ Por defecto borra archivos de `recorded/<canal>/` y `processed/<canal>/` con má
 CLEANUP_STREAM_FILES_MIN_AGE_HOURS=24
 ```
 
+Cuando `VK_ENABLED=true`, la limpieza también incluye `recorded/vk/<canal-vk>/` y `processed/vk/<canal-vk>/`. Puedes controlarlo manualmente con `--include-vk` o `--no-include-vk`.
+
 Si quieres limpiar solo una de las carpetas:
 
 ```bash
@@ -319,6 +338,32 @@ Si quieres limpiar solo una de las carpetas:
 `TWITCH_REQUEST_TIMEOUT`
 
 Timeout en segundos para las llamadas HTTP a la API de Twitch.
+
+## Soporte para VK Video Live
+
+`VK_ENABLED`
+
+Si está en `true`, inicia un monitor VK independiente del monitor Twitch. Ambos pueden grabar al mismo tiempo. Si está en `false`, no se valida ni consulta ninguna configuración VK.
+
+`VK_STREAM_URL`
+
+URL permanente del canal, por ejemplo `https://live.vkvideo.ru/redbreake`. También se aceptan `live.vkplay.ru` y `vkplay.live`.
+
+`VK_CHANNEL_NAME`
+
+Nombre usado en carpetas y archivos VK. Puede ser distinto de `TWITCH_USERNAME`. Si queda vacío, se deriva del último segmento de `VK_STREAM_URL`.
+
+`VK_QUALITY`, `VK_REFRESH`, `VK_REQUEST_TIMEOUT`, `VK_HLS_SEGMENTS_LIVE`
+
+Controlan la calidad, el intervalo de monitoreo, el tiempo máximo de cada consulta VK y la cantidad de segmentos HLS paralelos de VK. `VK_REQUEST_TIMEOUT` es independiente de `TWITCH_REQUEST_TIMEOUT`; si se agota, VK reintenta inmediatamente sin sumar la espera de `VK_REFRESH`.
+
+`VK_START_RETRY_DELAY`, `VK_START_RETRY_MAX`, `VK_OPEN_RETRY_ATTEMPTS`
+
+Controlan los reintentos internos de Streamlink al comenzar una grabación VK. Cubren tanto fallos al consultar la API de VK como errores temporales al abrir su CDN HLS, sin regresar prematuramente al ciclo general de monitoreo.
+
+`VK_NOTIFICATIONS_ENABLED`
+
+Permite notificaciones Telegram para eventos VK. Por defecto es `false`, por lo que ningún evento o error VK genera mensajes. `TELEGRAM_NOTIFICATIONS_ENABLED` también debe estar activo para poder habilitarlas en el futuro.
 
 `CLEANUP_STREAM_FILES_MIN_AGE_HOURS`
 
@@ -393,7 +438,7 @@ Cada archivo se llama igual que el evento, por ejemplo:
 - `compression_done.txt`
 - `fatal_error.txt`
 
-Puedes editar esos archivos directamente. Los placeholders se escriben entre llaves, por ejemplo `{channel}`, `{stream_title}`, `{game_name}`, `{quality}`, `{recorded_file}`, `{processed_file}`, `{vod_id}`, `{details}`. Si un archivo no existe, el script usa el texto por defecto incluido en el código.
+Puedes editar esos archivos directamente. Los placeholders se escriben entre llaves, por ejemplo `{platform}`, `{channel}`, `{stream_title}`, `{game_name}`, `{quality}`, `{recorded_file}`, `{processed_file}`, `{vod_id}`, `{details}`. Si un archivo no existe, el script usa el texto por defecto incluido en el código.
 
 El listado completo de templates y placeholders disponibles está en [telegram_templates/README.md](telegram_templates/README.md).
 
@@ -429,6 +474,8 @@ Si activas la compresión, el archivo comprimido se genera con este patrón:
 
 - `TWITCH_OAUTH_PRIVATE` es opcional.
 - El script usa la API de Twitch, así que necesitas `TWITCH_CLIENT_ID` y `TWITCH_CLIENT_SECRET`.
+- VK Video Live se consulta mediante Streamlink y no utiliza las credenciales de Twitch.
+- Las tareas post-stream de chat y VOD siguen siendo exclusivas de Twitch.
 - `streamlink` y `ffmpeg` se validan al iniciar.
 - Si `TWITCH_COMPRESS_PROCESSED_ENABLED=true`, también se valida que `HandBrakeCLI` exista y que el archivo de preset JSON exista.
 - Si `TWITCH_CHAT_DOWNLOAD=true`, también se valida que `tcd` exista en el sistema.

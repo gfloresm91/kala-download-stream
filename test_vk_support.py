@@ -1,0 +1,850 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+
+MODULE_PATH = Path(__file__).with_name("kala-stream-download.py")
+SPEC = importlib.util.spec_from_file_location("kala_stream_download", MODULE_PATH)
+assert SPEC and SPEC.loader
+downloader = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = downloader
+SPEC.loader.exec_module(downloader)
+
+
+CLEANUP_PATH = Path(__file__).with_name("cleanup-recorded.py")
+CLEANUP_SPEC = importlib.util.spec_from_file_location("cleanup_recorded", CLEANUP_PATH)
+assert CLEANUP_SPEC and CLEANUP_SPEC.loader
+cleanup = importlib.util.module_from_spec(CLEANUP_SPEC)
+sys.modules[CLEANUP_SPEC.name] = cleanup
+CLEANUP_SPEC.loader.exec_module(cleanup)
+
+
+def build_test_config(root_path: str, *extra_args: str):
+    parser = downloader.build_parser()
+    args = parser.parse_args(
+        [
+            "--username",
+            "twitch-name",
+            "--client-id",
+            "client-id",
+            "--client-secret",
+            "client-secret",
+            "--root-path",
+            root_path,
+            *extra_args,
+        ]
+    )
+    return downloader.build_config(args)
+
+
+class VkSupportTests(unittest.TestCase):
+    def build_config(self, root_path: str, *extra_args: str):
+        return build_test_config(root_path, *extra_args)
+
+    def test_vk_is_optional_by_default(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(temp_dir)
+
+        self.assertFalse(cfg.vk_enabled)
+
+    def test_vk_channel_is_derived_and_paths_are_isolated(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+            self.assertEqual(cfg.vk_channel_name, "redbreake")
+            self.assertEqual(
+                recorder.recorded_root,
+                Path(temp_dir).resolve() / "recorded" / "vk" / "redbreake",
+            )
+            self.assertFalse(recorder.notifier.enabled)
+
+    def test_vk_timeout_is_independent_from_twitch(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--request-timeout",
+                "45",
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--vk-request-timeout",
+                "15",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+        self.assertEqual(cfg.request_timeout, 45)
+        self.assertEqual(recorder.cfg.request_timeout, 15)
+        self.assertEqual(recorder.cfg.refresh, 5)
+
+    def test_vk_timeout_retries_without_refresh_sleep(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+            with patch.object(
+                recorder,
+                "get_live_stream_info",
+                side_effect=[downloader.VkCheckTimeout("timeout"), KeyboardInterrupt()],
+            ), patch.object(downloader.time, "sleep") as sleep:
+                with self.assertRaises(KeyboardInterrupt):
+                    recorder.loopcheck()
+
+        sleep.assert_not_called()
+
+    def test_vk_live_detection_maps_streamlink_metadata(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+            response = {
+                "plugin": "vkvideolive",
+                "metadata": {
+                    "id": "stream-id",
+                    "author": "redbreake",
+                    "category": "Just Chatting",
+                    "title": "VK test",
+                },
+                "streams": {"1080p": {"type": "hls"}, "best": {"type": "hls"}},
+            }
+
+            with patch.object(
+                downloader.subprocess,
+                "run",
+                return_value=CompletedProcess([], 0, json.dumps(response), ""),
+            ):
+                live_info = recorder.get_live_stream_info()
+
+        self.assertIsNotNone(live_info)
+        self.assertEqual(live_info["title"], "VK test")
+        self.assertEqual(live_info["game_name"], "Just Chatting")
+
+    def test_vk_recording_command_uses_vk_url_without_twitch_auth(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--oauth-private",
+                "private-token",
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--vk-quality",
+                "1080p",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+            with patch.object(
+                downloader.subprocess,
+                "run",
+                return_value=CompletedProcess([], 0),
+            ) as run:
+                recorder.run_streamlink_live(Path(temp_dir) / "vk.mp4")
+
+        command = run.call_args.args[0]
+        self.assertIn("https://live.vkvideo.ru/redbreake", command)
+        self.assertIn("1080p", command)
+        self.assertFalse(any("twitch-api-header" in item for item in command))
+        self.assertEqual(command[command.index("--retry-streams") + 1], "2.0")
+        self.assertEqual(command[command.index("--retry-max") + 1], "5")
+        self.assertEqual(command[command.index("--retry-open") + 1], "5")
+
+    def test_vk_processed_names_are_platform_scoped(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+            _, recorded_name, processed_name = recorder.build_targets(
+                live_info={"game_name": "Gaming"},
+                fallback_title="Same title",
+                fallback_game="Gaming",
+                present_date="20260809",
+                present_datetime="20260809_12h00m00s",
+            )
+
+        self.assertTrue(recorded_name.startswith("vk_"))
+        self.assertTrue(processed_name.startswith("vk_"))
+
+    # --- Etapa 1: cobertura adicional -----------------------------------------
+
+    def test_vk_rejects_non_https_scheme_and_unknown_host(self) -> None:
+        bad_urls = (
+            "http://live.vkvideo.ru/redbreake",
+            "ftp://live.vkplay.ru/redbreake",
+            "https://twitch.tv/redbreake",
+            "https://evil.example.com/redbreake",
+        )
+        with TemporaryDirectory() as temp_dir:
+            for bad_url in bad_urls:
+                cfg = self.build_config(
+                    temp_dir,
+                    "--vk-enabled",
+                    "--vk-stream-url",
+                    bad_url,
+                )
+                recorder = downloader.VkRecorder(cfg)
+                with self.assertRaises(ValueError, msg=bad_url):
+                    recorder.validate_config()
+
+    def test_vk_requires_a_resolvable_channel_name(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+        self.assertEqual(cfg.vk_channel_name, "")
+        with self.assertRaises(ValueError):
+            recorder.validate_config()
+
+    def test_vk_channel_name_cannot_escape_the_vk_root(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--vk-channel-name",
+                "../../etc/passwd",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+        vk_isolation_root = Path(temp_dir).resolve() / "recorded" / "vk"
+        self.assertNotIn("/", cfg.vk_channel_name)
+        self.assertNotIn("\\", cfg.vk_channel_name)
+        self.assertEqual(recorder.recorded_root.resolve().parent, vk_isolation_root)
+        self.assertEqual(recorder.processed_root.resolve().parent,
+                         Path(temp_dir).resolve() / "processed" / "vk")
+
+    def test_vk_channel_is_derived_from_every_supported_host(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            for host in sorted(downloader.VkRecorder.SUPPORTED_HOSTS):
+                cfg = self.build_config(
+                    temp_dir,
+                    "--vk-enabled",
+                    "--vk-stream-url",
+                    f"https://{host}/redbreake",
+                )
+                recorder = downloader.VkRecorder(cfg)
+                recorder.validate_config()
+
+                self.assertEqual(cfg.vk_channel_name, "redbreake", msg=host)
+                self.assertEqual(
+                    recorder.recorded_root,
+                    Path(temp_dir).resolve() / "recorded" / "vk" / "redbreake",
+                )
+
+    def test_vk_detection_returns_none_when_offline_or_unusable(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+            cases = (
+                CompletedProcess([], 1, "", "No playable streams found on this URL"),
+                CompletedProcess([], 0, "not-json{", ""),
+                CompletedProcess([], 0, json.dumps({"streams": {}}), ""),
+                CompletedProcess([], 0, json.dumps({"metadata": {"title": "x"}}), ""),
+            )
+            for result in cases:
+                with patch.object(downloader.subprocess, "run", return_value=result):
+                    self.assertIsNone(recorder.get_live_stream_info(), msg=result)
+
+    def test_vk_detection_timeout_raises_dedicated_error(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+            with patch.object(
+                downloader.subprocess,
+                "run",
+                side_effect=downloader.subprocess.TimeoutExpired(
+                    cmd="streamlink", timeout=10
+                ),
+            ):
+                with self.assertRaises(downloader.VkCheckTimeout):
+                    recorder.get_live_stream_info()
+
+    def test_vk_names_isolate_from_twitch_and_resolve_collisions(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+            processed_dir, _, processed_name = recorder.build_targets(
+                live_info={"game_name": "Gaming"},
+                fallback_title="Same title",
+                fallback_game="Gaming",
+                present_date="20260809",
+                present_datetime="20260809_12h00m00s",
+            )
+            processed_dir.mkdir(parents=True, exist_ok=True)
+
+            # A Twitch recording with the same date/title lives under a
+            # different root and must never influence the VK destination.
+            twitch_root = Path(temp_dir).resolve() / "processed" / "twitch-name"
+            twitch_root.mkdir(parents=True, exist_ok=True)
+            (twitch_root / processed_name.removeprefix("vk_")).write_bytes(b"")
+
+            first = recorder.make_safe_unique_file(processed_dir / processed_name)
+            first.write_bytes(b"")
+            second = recorder.make_safe_unique_file(processed_dir / processed_name)
+            second.write_bytes(b"")
+            third = recorder.make_safe_unique_file(processed_dir / processed_name)
+
+        self.assertTrue(
+            processed_dir.is_relative_to(Path(temp_dir).resolve() / "processed" / "vk")
+        )
+        self.assertTrue(first.name.startswith("vk_"))
+        self.assertEqual(second.name, f"{first.stem} (1){first.suffix}")
+        self.assertEqual(third.name, f"{first.stem} (2){first.suffix}")
+
+    def test_vk_processing_never_launches_chat_or_vod_tasks(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--chat-download",
+                "--download-vod",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+            self.assertFalse(recorder.cfg.chat_download)
+            self.assertFalse(recorder.cfg.download_vod)
+
+            with patch.object(recorder, "run_post_stream_tasks") as run_tasks, patch.object(
+                downloader.threading, "Thread"
+            ) as thread:
+                recorder.start_post_stream_tasks(
+                    Path(temp_dir),
+                    "vk_clip.mp4",
+                    None,
+                    downloader.datetime.now(downloader.timezone.utc),
+                )
+
+        run_tasks.assert_not_called()
+        thread.assert_not_called()
+
+    def test_vk_reuses_inherited_compression_with_vk_prefixed_names(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            compress_dir = Path(temp_dir) / "compressed"
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--compress-processed-enabled",
+                "--compress-processed-path",
+                str(compress_dir),
+                "--compress-processed-preset-file",
+                str(Path(temp_dir) / "preset.json"),
+                "--compress-processed-preset-name",
+                "Fast 1080p60",
+                "--no-telegram-notify-post-tasks",
+                "--no-telegram-notify-errors",
+            )
+            recorder = downloader.VkRecorder(cfg)
+            recorder.processed_root.mkdir(parents=True, exist_ok=True)
+            processed_file = recorder.processed_root / "vk_20260809_clip.mp4"
+            processed_file.write_bytes(b"")
+
+            class _FakePopen:
+                def __init__(self, *args, **kwargs):
+                    self.args = args
+
+                def wait(self):
+                    return 0
+
+            with patch.object(
+                downloader.subprocess, "Popen", side_effect=_FakePopen
+            ) as popen:
+                recorder.compress_processed_file(processed_file)
+
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("-i") + 1], str(processed_file))
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        self.assertTrue(out_path.name.startswith("vk_"))
+        self.assertEqual(out_path.parent, compress_dir.resolve())
+
+    def test_vk_reuses_inherited_archiving_with_vk_prefixed_names(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            archive_dir = Path(temp_dir) / "archive"
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--archive-processed-enabled",
+                "--archive-processed-path",
+                str(archive_dir),
+                "--archive-processed-mode",
+                "copy",
+                "--no-telegram-notify-post-tasks",
+            )
+            recorder = downloader.VkRecorder(cfg)
+            recorder.processed_root.mkdir(parents=True, exist_ok=True)
+            processed_file = recorder.processed_root / "vk_20260809_clip.mp4"
+            processed_file.write_bytes(b"data")
+
+            recorder.archive_processed_file(processed_file)
+
+            archived = archive_dir.resolve() / "vk_20260809_clip.mp4"
+            self.assertTrue(archived.is_file())
+            self.assertTrue(processed_file.is_file())
+
+    def test_vk_notifications_stay_off_unless_both_flags_are_set(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            global_only = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--telegram-notifications-enabled",
+                "--telegram-bot-token",
+                "bot",
+                "--telegram-chat-id",
+                "chat",
+            )
+            self.assertFalse(downloader.VkRecorder(global_only).notifier.enabled)
+
+            both = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+                "--telegram-notifications-enabled",
+                "--vk-notifications-enabled",
+                "--telegram-bot-token",
+                "bot",
+                "--telegram-chat-id",
+                "chat",
+            )
+            self.assertTrue(downloader.VkRecorder(both).notifier.enabled)
+
+    def test_notify_template_tags_the_originating_platform(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            vk_recorder = downloader.VkRecorder(cfg)
+            twitch_recorder = downloader.TwitchRecorder(cfg)
+
+            for recorder, expected in ((vk_recorder, "vk"), (twitch_recorder, "twitch")):
+                with patch.object(
+                    recorder.template_renderer, "render", return_value="msg"
+                ) as render, patch.object(recorder, "notify") as notify:
+                    recorder.notify_template("live", channel="redbreake")
+
+                self.assertEqual(render.call_args.kwargs.get("platform"), expected)
+                notify.assert_called_once()
+
+    def test_vk_monitor_wrapper_recovers_from_unexpected_exception(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = self.build_config(
+                temp_dir,
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            )
+            recorder = downloader.VkRecorder(cfg)
+
+            with patch.object(
+                recorder,
+                "run",
+                side_effect=[RuntimeError("boom"), KeyboardInterrupt()],
+            ), patch.object(downloader.time, "sleep") as sleep:
+                with self.assertRaises(KeyboardInterrupt):
+                    downloader.run_vk_monitor(recorder)
+
+        sleep.assert_called_once_with(recorder.cfg.refresh)
+
+
+class CleanupVkTests(unittest.TestCase):
+    def run_cleanup(self, extra_args, env=None):
+        calls = []
+
+        def fake_cleanup(target_dir, min_age_hours, dry_run):
+            calls.append((Path(target_dir), min_age_hours, dry_run))
+            return 0
+
+        base_env = {"VK_CHANNEL_NAME": "", "VK_STREAM_URL": ""}
+        base_env.update(env or {})
+        argv = [
+            "cleanup-recorded.py",
+            "--root-path",
+            self.root,
+            "--username",
+            "twitch-name",
+            "--min-age-hours",
+            "24",
+            "--targets",
+            "recorded",
+            "processed",
+            *extra_args,
+        ]
+
+        with patch.object(cleanup, "load_dotenv", lambda *a, **k: None), patch.object(
+            cleanup, "cleanup_directory", side_effect=fake_cleanup
+        ), patch.dict(cleanup.os.environ, base_env, clear=False), patch.object(
+            cleanup.sys, "argv", argv
+        ):
+            rc = cleanup.main()
+        return rc, calls
+
+    def setUp(self) -> None:
+        self._temp = TemporaryDirectory()
+        self.root = self._temp.name
+        self.addCleanup(self._temp.cleanup)
+
+    def test_cleanup_includes_vk_with_explicit_channel(self) -> None:
+        rc, calls = self.run_cleanup(
+            ["--include-vk", "--dry-run", "--vk-channel-name", "redbreake"]
+        )
+        targets = {path for path, _, _ in calls}
+        root = Path(self.root).resolve()
+
+        self.assertEqual(rc, 0)
+        self.assertIn(root / "recorded" / "vk" / "redbreake", targets)
+        self.assertIn(root / "processed" / "vk" / "redbreake", targets)
+        self.assertTrue(all(dry_run for _, _, dry_run in calls))
+
+    def test_cleanup_derives_vk_channel_from_stream_url(self) -> None:
+        rc, calls = self.run_cleanup(
+            ["--include-vk", "--dry-run"],
+            env={"VK_STREAM_URL": "https://live.vkvideo.ru/redbreake"},
+        )
+        targets = {path for path, _, _ in calls}
+        root = Path(self.root).resolve()
+
+        self.assertEqual(rc, 0)
+        self.assertIn(root / "recorded" / "vk" / "redbreake", targets)
+        self.assertIn(root / "processed" / "vk" / "redbreake", targets)
+
+    def test_cleanup_skips_vk_when_disabled(self) -> None:
+        rc, calls = self.run_cleanup(
+            ["--no-include-vk", "--dry-run", "--vk-channel-name", "redbreake"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(any("vk" in path.parts for path, _, _ in calls))
+
+    def test_cleanup_rejects_unsafe_vk_channel_name(self) -> None:
+        rc, _ = self.run_cleanup(
+            ["--include-vk", "--dry-run", "--vk-channel-name", "../evil"]
+        )
+        self.assertEqual(rc, 1)
+
+    def test_cleanup_requires_a_vk_channel_source(self) -> None:
+        rc, _ = self.run_cleanup(["--include-vk", "--dry-run"])
+        self.assertEqual(rc, 1)
+
+
+class ConcurrentIntegrationTests(unittest.TestCase):
+    """Etapa 2: simulación local de Twitch y VK grabando al mismo tiempo.
+
+    No usa red ni binarios reales: streamlink y ffmpeg se sustituyen por
+    escrituras de archivo instantáneas, pero Twitch y VK corren en threads
+    reales para ejercitar la concurrencia real del proceso.
+    """
+
+    LIVE_INFO = {
+        "id": "999",
+        "title": "Misma Emision",
+        "game_name": "Just Chatting",
+        "started_at": "2026-09-11T20:00:00Z",
+    }
+
+    def run_concurrently(self, temp_dir: str, *, vk_delay: float, twitch_delay: float):
+        cfg = build_test_config(
+            temp_dir,
+            "--vk-enabled",
+            "--vk-stream-url",
+            "https://live.vkvideo.ru/redbreake",
+            "--no-telegram-notify-startup",
+            "--no-telegram-notify-live",
+            "--no-telegram-notify-recording-started",
+            "--no-telegram-notify-recording-done",
+            "--no-telegram-notify-processed",
+        )
+        twitch = downloader.TwitchRecorder(cfg)
+        vk = downloader.VkRecorder(cfg)
+        twitch.ensure_directories()
+        vk.ensure_directories()
+
+        delays = {"twitch": twitch_delay, "vk": vk_delay}
+
+        def fake_streamlink(self_recorder, output_file):
+            time.sleep(delays[self_recorder.platform])
+            output_file.write_bytes(f"fake-{self_recorder.platform}-bytes".encode())
+            return 0
+
+        def fake_ffmpeg(self_recorder, input_file, output_file):
+            output_file.write_bytes(input_file.read_bytes())
+
+        errors: list[Exception] = []
+
+        def run_one(recorder):
+            try:
+                with patch.object(
+                    type(recorder), "run_streamlink_live", fake_streamlink
+                ), patch.object(
+                    type(recorder), "run_ffmpeg_fix", fake_ffmpeg
+                ), patch.object(
+                    recorder, "compress_processed_file"
+                ), patch.object(
+                    recorder, "archive_processed_file"
+                ), patch.object(
+                    recorder, "start_post_stream_tasks"
+                ), patch.object(
+                    recorder,
+                    "start_recording_processing",
+                    side_effect=lambda **kwargs: recorder.process_recording(**kwargs),
+                ):
+                    recorder.handle_live_stream(dict(self.LIVE_INFO))
+            except Exception as exc:  # surfaced to the test thread below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=run_one, args=(twitch,)),
+            threading.Thread(target=run_one, args=(vk,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive(), "El thread no terminó a tiempo")
+
+        return cfg, errors
+
+    def assert_isolated_outputs(self, temp_dir: str, errors: list[Exception]) -> None:
+        self.assertEqual(errors, [])
+
+        root = Path(temp_dir).resolve()
+        twitch_processed = list((root / "processed" / "twitch-name").glob("*.mp4"))
+        vk_processed = list((root / "processed" / "vk" / "redbreake").glob("*.mp4"))
+        twitch_recorded = list((root / "recorded" / "twitch-name").glob("*.mp4"))
+        vk_recorded = list((root / "recorded" / "vk" / "redbreake").glob("*.mp4"))
+
+        self.assertEqual(len(twitch_processed), 1)
+        self.assertEqual(len(vk_processed), 1)
+        self.assertEqual(len(twitch_recorded), 1)
+        self.assertEqual(len(vk_recorded), 1)
+
+        self.assertFalse(twitch_processed[0].name.startswith("vk_"))
+        self.assertTrue(vk_processed[0].name.startswith("vk_"))
+        self.assertFalse(twitch_recorded[0].name.startswith("vk_"))
+        self.assertTrue(vk_recorded[0].name.startswith("vk_"))
+
+        self.assertEqual(twitch_processed[0].read_bytes(), b"fake-twitch-bytes")
+        self.assertEqual(vk_processed[0].read_bytes(), b"fake-vk-bytes")
+
+    def test_twitch_finishing_first_does_not_collide_with_vk(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            _, errors = self.run_concurrently(temp_dir, twitch_delay=0.0, vk_delay=0.05)
+            self.assert_isolated_outputs(temp_dir, errors)
+
+    def test_vk_finishing_first_does_not_collide_with_twitch(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            _, errors = self.run_concurrently(temp_dir, twitch_delay=0.05, vk_delay=0.0)
+            self.assert_isolated_outputs(temp_dir, errors)
+
+
+class ProcessingResilienceTests(unittest.TestCase):
+    """Etapa 2: comportamiento ante fallos durante el procesamiento en background,
+    como referencia de qué esperar si el proceso se interrumpe a mitad de camino."""
+
+    def test_ffmpeg_failure_preserves_the_original_recording(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(temp_dir)
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+
+            recorded_file = (
+                recorder.recorded_root
+                / "20260911_120000_Titulo_Juego_twitch-name.mp4"
+            )
+            recorded_file.write_bytes(b"original-bytes")
+
+            with patch.object(
+                recorder, "run_ffmpeg_fix", side_effect=RuntimeError("ffmpeg crashed")
+            ), patch.object(recorder, "notify_template"):
+                recorder._process_recording(
+                    recorded_file=recorded_file,
+                    live_info={"game_name": "Juego"},
+                    stream_title="Titulo",
+                    game_name="Juego",
+                    present_date="20260911",
+                    present_datetime="20260911_12h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                )
+
+            remaining = list(recorder.recorded_root.glob("*.mp4"))
+            processed = list(recorder.processed_root.glob("*.mp4"))
+
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0].read_bytes(), b"original-bytes")
+            self.assertEqual(processed, [])
+
+    def test_background_processing_exception_is_reported_and_not_raised(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cfg = build_test_config(temp_dir)
+            recorder = downloader.TwitchRecorder(cfg)
+            recorder.ensure_directories()
+            recorded_file = recorder.recorded_root / "20260911_clip.mp4"
+            recorded_file.write_bytes(b"x")
+
+            with patch.object(
+                recorder, "_process_recording", side_effect=RuntimeError("boom")
+            ), patch.object(recorder, "notify_template") as notify_template:
+                recorder.process_recording(
+                    recorded_file=recorded_file,
+                    live_info={},
+                    stream_title="t",
+                    game_name="g",
+                    present_date="20260911",
+                    present_datetime="20260911_12h00m00s",
+                    stream_started_at=None,
+                    stream_finished_at=downloader.datetime.now(downloader.timezone.utc),
+                )
+
+        notify_template.assert_called_once()
+        self.assertEqual(
+            notify_template.call_args.args[0], "background_processing_error"
+        )
+
+
+class MainWiringTests(unittest.TestCase):
+    """Etapa 2: ejercita el cableado real de main() (no solo VkRecorder aislado)
+    para confirmar que VK_ENABLED controla exactamente el thread adicional."""
+
+    class _FakeThread:
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
+            self.target = target
+            self.args = args
+            self.kwargs = kwargs or {}
+            self.daemon = daemon
+            self.name = name
+
+        def start(self) -> None:
+            # Deliberadamente no ejecuta el target: en este test solo
+            # interesa verificar CÓMO main() arma el thread, no correrlo.
+            pass
+
+    def setUp(self) -> None:
+        self._temp = TemporaryDirectory()
+        self.root = self._temp.name
+        self.addCleanup(self._temp.cleanup)
+
+    def run_main(self, extra_args):
+        recorded: dict[str, object] = {}
+        threads_created: list["MainWiringTests._FakeThread"] = []
+
+        def fake_twitch_run(self_recorder):
+            recorded["twitch_ran"] = True
+
+        def spy_thread(*args, **kwargs):
+            thread = self._FakeThread(*args, **kwargs)
+            threads_created.append(thread)
+            return thread
+
+        argv = [
+            "kala-stream-download.py",
+            "--username",
+            "twitch-name",
+            "--client-id",
+            "cid",
+            "--client-secret",
+            "csecret",
+            "--root-path",
+            self.root,
+            "--no-telegram-notify-startup",
+            *extra_args,
+        ]
+
+        with patch.object(
+            downloader, "load_dotenv", lambda *a, **k: None
+        ), patch.object(downloader.sys, "argv", argv), patch.object(
+            downloader.TwitchRecorder, "run", fake_twitch_run
+        ), patch.object(
+            downloader.VkRecorder, "validate_config", lambda self: None
+        ), patch.object(
+            downloader.threading, "Thread", side_effect=spy_thread
+        ):
+            rc = downloader.main()
+
+        return rc, threads_created, recorded
+
+    def test_vk_disabled_keeps_the_twitch_only_flow_unchanged(self) -> None:
+        rc, threads, recorded = self.run_main(["--no-vk-enabled"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(threads, [])
+        self.assertTrue(recorded.get("twitch_ran"))
+
+    def test_vk_enabled_starts_exactly_one_daemon_monitor_alongside_twitch(self) -> None:
+        rc, threads, recorded = self.run_main(
+            [
+                "--vk-enabled",
+                "--vk-stream-url",
+                "https://live.vkvideo.ru/redbreake",
+            ]
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(threads), 1)
+        vk_thread = threads[0]
+        self.assertTrue(vk_thread.daemon)
+        self.assertEqual(vk_thread.name, "vk-monitor-redbreake")
+        self.assertIs(vk_thread.target, downloader.run_vk_monitor)
+        self.assertIsInstance(vk_thread.args[0], downloader.VkRecorder)
+        self.assertTrue(recorded.get("twitch_ran"))
+
+
+if __name__ == "__main__":
+    unittest.main()

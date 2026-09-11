@@ -9,6 +9,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -45,6 +46,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["recorded", "processed"],
         default=os.getenv("CLEANUP_STREAM_FILES_TARGETS", "recorded,processed").replace(",", " ").split(),
         help="Carpetas bajo TWITCH_ROOT_PATH que se limpiarán.",
+    )
+    parser.add_argument(
+        "--include-vk",
+        action=argparse.BooleanOptionalAction,
+        default=os.getenv("VK_ENABLED", "false").strip().lower()
+        in {"1", "true", "yes", "y", "on"},
+        help="Incluye recorded/vk/<canal> y processed/vk/<canal>.",
+    )
+    parser.add_argument(
+        "--vk-channel-name",
+        default=os.getenv("VK_CHANNEL_NAME", ""),
+        help="Canal VK; si se omite, se deriva desde VK_STREAM_URL.",
     )
     parser.add_argument(
         "--dry-run",
@@ -129,6 +142,13 @@ def remove_empty_dirs(root_dir: Path, dry_run: bool) -> None:
                 path.rmdir()
 
 
+def vk_channel_name(configured_name: str, stream_url: str) -> str:
+    if configured_name.strip():
+        return configured_name.strip()
+    path_parts = [part for part in urlparse(stream_url).path.split("/") if part]
+    return path_parts[-1] if path_parts else ""
+
+
 def main() -> int:
     load_dotenv()
     parser = build_parser()
@@ -139,6 +159,22 @@ def main() -> int:
         root_path = Path(args.root_path).expanduser().resolve()
         for target in args.targets:
             cleanup_directory(root_path / target / args.username, args.min_age_hours, args.dry_run)
+            if args.include_vk:
+                vk_channel = vk_channel_name(
+                    args.vk_channel_name,
+                    os.getenv("VK_STREAM_URL", ""),
+                )
+                if not vk_channel:
+                    raise ValueError(
+                        "Para limpiar VK debes indicar VK_CHANNEL_NAME o VK_STREAM_URL"
+                    )
+                if Path(vk_channel).name != vk_channel or vk_channel in {".", ".."}:
+                    raise ValueError("El nombre de canal VK no es seguro para una ruta")
+                cleanup_directory(
+                    root_path / target / "vk" / vk_channel,
+                    args.min_age_hours,
+                    args.dry_run,
+                )
         return 0
     except Exception as exc:
         logging.exception("Error limpiando archivos antiguos: %s", exc)

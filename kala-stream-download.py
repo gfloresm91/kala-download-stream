@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import shutil
@@ -11,10 +12,11 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -145,6 +147,10 @@ class SafeTemplateValues(dict):
         return "{" + key + "}"
 
 
+class VkCheckTimeout(RuntimeError):
+    """La consulta de estado VK agotó su tiempo; se puede reintentar de inmediato."""
+
+
 class TelegramTemplateRenderer:
     def __init__(self, templates_path: Path | None) -> None:
         self.templates_path = templates_path
@@ -225,6 +231,17 @@ class Config:
     telegram_notify_post_tasks: bool
     telegram_notify_errors: bool
     telegram_templates_path: Path | None
+    vk_enabled: bool
+    vk_stream_url: str
+    vk_channel_name: str
+    vk_quality: str
+    vk_refresh: float
+    vk_request_timeout: int
+    vk_hls_segments_live: int
+    vk_start_retry_delay: float
+    vk_start_retry_max: int
+    vk_open_retry_attempts: int
+    vk_notifications_enabled: bool
     log_level: str
 
 
@@ -280,6 +297,7 @@ class TwitchRecorder:
 
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
+        self.platform = "twitch"
         self.session = requests.Session()
         self.notifier = TelegramNotifier(cfg)
         self.template_renderer = TelegramTemplateRenderer(cfg.telegram_templates_path)
@@ -385,6 +403,7 @@ class TwitchRecorder:
         errors_only: bool = False,
         **values: object,
     ) -> None:
+        values.setdefault("platform", self.platform)
         message = self.template_renderer.render(template_name, **values)
         self.notify(message, errors_only=errors_only)
 
@@ -1326,6 +1345,212 @@ class TwitchRecorder:
         return self.ensure_simple_path_length(candidate)
 
 
+class VkRecorder(TwitchRecorder):
+    SUPPORTED_HOSTS = {"live.vkvideo.ru", "live.vkplay.ru", "vkplay.live"}
+
+    def __init__(self, cfg: Config) -> None:
+        vk_cfg = replace(
+            cfg,
+            oauth_private="",
+            username=cfg.vk_channel_name,
+            quality=cfg.vk_quality,
+            refresh=cfg.vk_refresh,
+            request_timeout=cfg.vk_request_timeout,
+            chat_download=False,
+            download_vod=False,
+            hls_segments_live=cfg.vk_hls_segments_live,
+            delete_recorded_mode=1,
+            telegram_notifications_enabled=(
+                cfg.telegram_notifications_enabled
+                and cfg.vk_notifications_enabled
+            ),
+        )
+        super().__init__(vk_cfg)
+        self.platform = "vk"
+        self.stream_url = cfg.vk_stream_url
+        self.recorded_root = self.cfg.root_path / "recorded" / "vk" / self.cfg.username
+        self.processed_root = self.cfg.root_path / "processed" / "vk" / self.cfg.username
+
+    def run(self) -> None:
+        self.validate_config()
+        self.ensure_dependencies()
+        self.ensure_directories()
+
+        logging.info("Monitor VK Video Live iniciado")
+        logging.info("Canal VK: %s", self.cfg.username)
+        logging.info("URL VK: %s", self.stream_url)
+        logging.info("Calidad VK: %s", self.cfg.quality)
+        logging.info("Notificaciones VK: %s", self.cfg.telegram_notifications_enabled)
+        logging.info("Refresh VK: %.1f segundos", self.cfg.refresh)
+
+        if self.cfg.telegram_notify_startup:
+            self.notify_template(
+                "startup",
+                channel=self.cfg.username,
+                root_path=self.cfg.root_path,
+            )
+
+        self.loopcheck()
+
+    def validate_config(self) -> None:
+        if not self.stream_url:
+            raise ValueError("Si VK_ENABLED=true debes indicar VK_STREAM_URL")
+
+        parsed_url = urlparse(self.stream_url)
+        if parsed_url.scheme != "https" or parsed_url.hostname not in self.SUPPORTED_HOSTS:
+            supported = ", ".join(sorted(self.SUPPORTED_HOSTS))
+            raise ValueError(
+                f"VK_STREAM_URL debe ser una URL HTTPS de VK Video Live ({supported})"
+            )
+        if self.cfg.request_timeout < 1:
+            raise ValueError("VK_REQUEST_TIMEOUT debe ser mayor o igual a 1")
+        if self.cfg.vk_start_retry_delay < 1:
+            raise ValueError("VK_START_RETRY_DELAY debe ser mayor o igual a 1")
+        if self.cfg.vk_start_retry_max < 1:
+            raise ValueError("VK_START_RETRY_MAX debe ser mayor o igual a 1")
+        if self.cfg.vk_open_retry_attempts < 1:
+            raise ValueError("VK_OPEN_RETRY_ATTEMPTS debe ser mayor o igual a 1")
+        super().validate_config()
+
+    def get_live_stream_info(self) -> Optional[dict]:
+        cmd = [
+            self.cfg.streamlink_binary,
+            "--json",
+            self.stream_url,
+        ]
+        logging.debug("CMD VK detect: %s", " ".join(cmd))
+
+        try:
+            result = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=max(10, self.cfg.request_timeout),
+            )
+        except subprocess.TimeoutExpired:
+            raise VkCheckTimeout(
+                f"Timeout consultando el estado del canal VK {self.cfg.username}"
+            )
+
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            logging.debug("Canal VK sin stream disponible: %s", details)
+            return None
+
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            logging.warning("Streamlink devolvió JSON inválido para VK: %s", exc)
+            return None
+
+        streams = payload.get("streams") or {}
+        if not streams:
+            return None
+
+        metadata = payload.get("metadata") or {}
+        return {
+            "id": metadata.get("id"),
+            "title": metadata.get("title") or "Untitled",
+            "game_name": metadata.get("category") or "UnknownCategory",
+            "author": metadata.get("author") or self.cfg.username,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def loopcheck(self) -> None:
+        while True:
+            try:
+                live_info = self.get_live_stream_info()
+            except VkCheckTimeout as exc:
+                logging.warning("%s. Reintentando inmediatamente.", exc)
+                continue
+            except Exception as exc:
+                logging.exception("Error inesperado consultando VK: %s", exc)
+                time.sleep(self.cfg.refresh)
+                continue
+
+            if not live_info:
+                logging.info(
+                    "[%s] VK/%s está offline. Reintentando en %.1fs",
+                    self.now_local().strftime("%H:%M:%S"),
+                    self.cfg.username,
+                    self.cfg.refresh,
+                )
+                time.sleep(self.cfg.refresh)
+                continue
+
+            logging.info(
+                "[%s] VK/%s está EN VIVO - %s",
+                self.now_local().strftime("%H:%M:%S"),
+                self.cfg.username,
+                live_info.get("title", ""),
+            )
+
+            try:
+                self.handle_live_stream(live_info)
+            except Exception as exc:
+                logging.exception("Error procesando stream VK: %s", exc)
+                self.notify_template(
+                    "stream_processing_error",
+                    channel=self.cfg.username,
+                    details=exc,
+                    errors_only=True,
+                )
+
+            logging.info("VK/%s vuelve a monitoreo...", self.cfg.username)
+            time.sleep(self.cfg.refresh)
+
+    def run_streamlink_live(self, output_file: Path) -> int:
+        cmd = [self.cfg.streamlink_binary]
+
+        if self.cfg.streamlink_debug:
+            cmd += ["--loglevel", "trace"]
+
+        cmd += [
+            "--retry-streams",
+            str(self.cfg.vk_start_retry_delay),
+            "--retry-max",
+            str(self.cfg.vk_start_retry_max),
+            "--retry-open",
+            str(self.cfg.vk_open_retry_attempts),
+            "--stream-segment-threads",
+            str(self.cfg.hls_segments_live),
+            "--hls-live-restart",
+            self.stream_url,
+            self.cfg.quality,
+            "-o",
+            str(output_file),
+        ]
+
+        logging.info("Iniciando streamlink VK live...")
+        logging.debug("CMD: %s", " ".join(cmd))
+        result = subprocess.run(cmd, check=False)
+        return result.returncode
+
+    def build_targets(
+        self,
+        live_info: dict,
+        fallback_title: str,
+        fallback_game: str,
+        present_date: str,
+        present_datetime: str,
+    ) -> tuple[Path, str, str]:
+        processed_dir, recorded_name, processed_name = super().build_targets(
+            live_info=live_info,
+            fallback_title=fallback_title,
+            fallback_game=fallback_game,
+            present_date=present_date,
+            present_datetime=present_datetime,
+        )
+        recorded_path = self.ensure_simple_path_length(
+            self.recorded_root / f"vk_{recorded_name}"
+        )
+        processed_path = self.ensure_simple_path_length(
+            processed_dir / f"vk_{processed_name}"
+        )
+        return processed_path.parent, recorded_path.name, processed_path.name
+
+
 def sanitize_name(value: str) -> str:
     value = value.replace("\n", " ").replace("\r", " ").strip()
 
@@ -1386,9 +1611,16 @@ def resolve_project_path(value: str) -> Path:
     return (SCRIPT_DIR / path).resolve()
 
 
+def channel_name_from_url(value: str) -> str:
+    if not value:
+        return ""
+    path_parts = [part for part in urlparse(value).path.split("/") if part]
+    return sanitize_name(path_parts[-1]) if path_parts else ""
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Graba directos de Twitch automáticamente."
+        description="Graba directos de Twitch y, opcionalmente, VK Video Live."
     )
 
     parser.add_argument(
@@ -1495,6 +1727,59 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--request-timeout", type=int, default=env_int("TWITCH_REQUEST_TIMEOUT", 15))
     parser.add_argument(
+        "--vk-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("VK_ENABLED", False),
+        help="Monitorea también el canal configurado de VK Video Live.",
+    )
+    parser.add_argument(
+        "--vk-stream-url",
+        default=os.getenv("VK_STREAM_URL", ""),
+        help="URL permanente del canal en live.vkvideo.ru.",
+    )
+    parser.add_argument(
+        "--vk-channel-name",
+        default=os.getenv("VK_CHANNEL_NAME", ""),
+        help="Nombre estable para las carpetas VK; por defecto se deriva de la URL.",
+    )
+    parser.add_argument("--vk-quality", default=os.getenv("VK_QUALITY", "best"))
+    parser.add_argument(
+        "--vk-refresh",
+        type=float,
+        default=env_float("VK_REFRESH", 5.0),
+    )
+    parser.add_argument(
+        "--vk-request-timeout",
+        type=int,
+        default=env_int("VK_REQUEST_TIMEOUT", 10),
+    )
+    parser.add_argument(
+        "--vk-hls-segments-live",
+        type=int,
+        default=env_int("VK_HLS_SEGMENTS_LIVE", 3),
+    )
+    parser.add_argument(
+        "--vk-start-retry-delay",
+        type=float,
+        default=env_float("VK_START_RETRY_DELAY", 2.0),
+    )
+    parser.add_argument(
+        "--vk-start-retry-max",
+        type=int,
+        default=env_int("VK_START_RETRY_MAX", 5),
+    )
+    parser.add_argument(
+        "--vk-open-retry-attempts",
+        type=int,
+        default=env_int("VK_OPEN_RETRY_ATTEMPTS", 5),
+    )
+    parser.add_argument(
+        "--vk-notifications-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("VK_NOTIFICATIONS_ENABLED", False),
+        help="Permite notificaciones de eventos VK; desactivado por defecto.",
+    )
+    parser.add_argument(
         "--telegram-notifications-enabled",
         action=argparse.BooleanOptionalAction,
         default=env_bool("TELEGRAM_NOTIFICATIONS_ENABLED", False),
@@ -1559,6 +1844,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_config(args: argparse.Namespace) -> Config:
+    vk_channel_name = args.vk_channel_name or channel_name_from_url(args.vk_stream_url)
     return Config(
         client_id=args.client_id,
         client_secret=args.client_secret,
@@ -1618,6 +1904,17 @@ def build_config(args: argparse.Namespace) -> Config:
             if args.telegram_templates_path
             else None
         ),
+        vk_enabled=args.vk_enabled,
+        vk_stream_url=args.vk_stream_url.strip(),
+        vk_channel_name=sanitize_name(vk_channel_name) if vk_channel_name else "",
+        vk_quality=args.vk_quality,
+        vk_refresh=args.vk_refresh,
+        vk_request_timeout=args.vk_request_timeout,
+        vk_hls_segments_live=args.vk_hls_segments_live,
+        vk_start_retry_delay=args.vk_start_retry_delay,
+        vk_start_retry_max=args.vk_start_retry_max,
+        vk_open_retry_attempts=args.vk_open_retry_attempts,
+        vk_notifications_enabled=args.vk_notifications_enabled,
         log_level=args.log_level,
     )
 
@@ -1630,6 +1927,19 @@ def configure_logging(level: str) -> None:
     )
 
 
+def run_vk_monitor(recorder: VkRecorder) -> None:
+    while True:
+        try:
+            recorder.run()
+        except Exception as exc:
+            logging.exception(
+                "El monitor VK terminó inesperadamente: %s. Reintentando en %.1fs",
+                exc,
+                recorder.cfg.refresh,
+            )
+            time.sleep(recorder.cfg.refresh)
+
+
 def main() -> int:
     load_dotenv()
     parser = build_parser()
@@ -1639,6 +1949,17 @@ def main() -> int:
 
     try:
         cfg = build_config(args)
+        if cfg.vk_enabled:
+            vk_recorder = VkRecorder(cfg)
+            vk_recorder.validate_config()
+            vk_worker = threading.Thread(
+                target=run_vk_monitor,
+                args=(vk_recorder,),
+                daemon=True,
+                name=f"vk-monitor-{cfg.vk_channel_name}",
+            )
+            vk_worker.start()
+
         recorder = TwitchRecorder(cfg)
         recorder.run()
         return 0
@@ -1650,6 +1971,7 @@ def main() -> int:
         if cfg and cfg.telegram_notify_errors:
             message = TelegramTemplateRenderer(cfg.telegram_templates_path).render(
                 "fatal_error",
+                platform="twitch",
                 channel=cfg.username,
                 details=exc,
             )

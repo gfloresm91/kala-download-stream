@@ -1,0 +1,543 @@
+# Plan de continuidad: grabación simultánea de Twitch y VK
+
+## Propósito
+
+Este documento permite que otra IA o desarrollador continúe, valide y despliegue el soporte multiplataforma de `kala-stream-downloader` sin depender del historial de conversación.
+
+El objetivo es que el proceso existente pueda:
+
+1. seguir monitoreando y grabando Twitch como hasta ahora;
+2. monitorear opcionalmente un canal de VK Video Live en paralelo;
+3. grabar Twitch y VK simultáneamente cuando ambos estén en directo;
+4. procesar, comprimir y archivar ambas fuentes sin sobrescribir archivos;
+5. mantener aislados los archivos y errores de cada plataforma;
+6. conservar el comportamiento anterior cuando VK esté desactivado.
+
+## Ubicación y estado actual
+
+Repositorio:
+
+```text
+/Users/gabriel/Developer/kala-apps/kala-stream-downloader
+```
+
+Estado observado el 7 de septiembre de 2026:
+
+- rama: `main`;
+- último commit: `b63d04d` (`v1.4.0`, notificaciones configurables de Telegram);
+- el soporte VK existe en el working tree, pero **todavía no está commiteado**;
+- no existe una migración de datos ni cambios de base de datos;
+- el `.env` real contiene secretos y nunca debe imprimirse ni versionarse;
+- el plan original no quedó guardado como documento independiente; este archivo reconstruye las decisiones desde el código, pruebas, README y acuerdos confirmados.
+
+Actualización del 7 de septiembre de 2026 (Etapa 1 en progreso):
+
+- entorno verificado: Python 3.10.15, Streamlink 8.1.0 (con plugin `vkvideolive`), FFmpeg 8.1;
+- `test_vk_support.py` ampliado de 7 a 25 casos; `python3 -m unittest -v test_vk_support.py` pasa completo y `python3 -m py_compile kala-stream-download.py cleanup-recorded.py test_vk_support.py` es limpio;
+- sigue sin commit; el commit dedicado de la Etapa 0 lo ejecuta el usuario.
+
+Actualización del 11 de septiembre de 2026 (Etapa 2 completada):
+
+- entorno reconfirmado: Python 3.10.15, Streamlink 8.1.0, FFmpeg 8.1, `HandBrakeCLI` presente en PATH (arranca correctamente; no expone un `--version` de una línea en este build, se registra por presencia y por una compresión real ejecutada minutos antes de esta sesión);
+- `test_vk_support.py` ampliado de 25 a 31 casos con tres clases nuevas: `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`;
+- suite completa verde, ejecutada 5 veces seguidas sin flakiness (las pruebas de concurrencia usan threads reales, no solo mocks síncronos);
+- sigue sin commit.
+
+Cambios locales asociados:
+
+```text
+M  .env_example
+M  README.md
+M  cleanup-recorded.py
+M  kala-stream-download.py
+M  telegram_templates/README.md
+?? test_vk_support.py
+?? upload-lives.sh
+```
+
+`upload-lives.sh` forma parte del flujo posterior de publicación al NAS y generación de portadas. No es necesario para detectar ni grabar Twitch/VK, por lo que conviene revisarlo y commitearlo separadamente si se quiere mantener commits atómicos.
+
+## Decisiones funcionales confirmadas
+
+- Twitch y VK deben poder estar activos al mismo tiempo.
+- VK es opcional y está desactivado por defecto mediante `VK_ENABLED=false`.
+- El canal VK puede tener un nombre distinto al canal Twitch.
+- Si `VK_CHANNEL_NAME` queda vacío, se deriva desde el último segmento de `VK_STREAM_URL`.
+- Las rutas de VK se aíslan bajo `recorded/vk/<canal>/` y `processed/vk/<canal>/`.
+- Los nombres finales de VK reciben el prefijo `vk_` para evitar colisiones con una emisión Twitch de igual fecha o título.
+- Si aun así existe el destino, se conserva el archivo y se crea `archivo (1).mp4`, `archivo (2).mp4`, etc.; nunca se sobrescribe silenciosamente.
+- Twitch conserva su flujo de chat y descarga de VOD. Esas tareas no aplican a VK.
+- VK reutiliza el procesamiento FFmpeg, la compresión HandBrake y el archivado configurables del flujo base.
+- Las notificaciones VK son independientes y permanecen desactivadas por defecto con `VK_NOTIFICATIONS_ENABLED=false`.
+- Un fallo del monitor VK no debe detener permanentemente el monitor Twitch.
+- La publicación al NAS debe operar sobre el nombre final completo, incluidos prefijos de plataforma y sufijos de duplicado.
+
+## Arquitectura implementada
+
+### Proceso principal
+
+`main()` carga `.env`, construye una configuración compartida y:
+
+1. si `VK_ENABLED=true`, crea `VkRecorder` y lo inicia en un thread daemon llamado `vk-monitor-<canal>`;
+2. ejecuta `TwitchRecorder.run()` en el thread principal;
+3. Twitch y VK mantienen ciclos de detección independientes;
+4. cada grabación terminada lanza su procesamiento en background.
+
+Flujo resumido:
+
+```text
+Proceso Python
+├── thread principal: TwitchRecorder
+│   ├── Twitch API: estado y metadata
+│   ├── streamlink: grabación Twitch
+│   ├── ffmpeg: reparación/faststart del procesado
+│   └── tareas Twitch: chat, VOD, compresión y archivado
+└── thread daemon: VkRecorder
+    ├── streamlink --json: estado y metadata VK
+    ├── streamlink: grabación VK
+    ├── ffmpeg: reparación/faststart del procesado
+    └── tareas compartidas: compresión y archivado
+```
+
+### `VkRecorder`
+
+`VkRecorder` hereda de `TwitchRecorder` para reutilizar:
+
+- saneamiento y límites de nombres/rutas;
+- generación de destinos únicos;
+- procesamiento mediante FFmpeg;
+- compresión mediante HandBrake;
+- archivado adicional;
+- plantillas y envío de notificaciones;
+- manejo de errores del procesamiento en background.
+
+Sobrescribe o ajusta:
+
+- `platform = "vk"`;
+- URL, canal, calidad, refresh, timeout y segmentos HLS propios;
+- detección del directo mediante `streamlink --json`;
+- comando de grabación contra la URL VK, sin token ni cookies Twitch;
+- reintentos de inicio y apertura de HLS;
+- raíces `recorded/vk/...` y `processed/vk/...`;
+- nombres con prefijo `vk_`;
+- descarga de chat y VOD desactivadas;
+- política de conservar la grabación original (`delete_recorded_mode=1`).
+
+Hosts VK aceptados actualmente:
+
+```text
+live.vkvideo.ru
+live.vkplay.ru
+vkplay.live
+```
+
+La URL debe usar HTTPS.
+
+### Detección y reintentos de VK
+
+La detección ejecuta:
+
+```bash
+streamlink --json "$VK_STREAM_URL"
+```
+
+Se considera que el canal está en directo cuando la respuesta JSON contiene streams. La metadata disponible se transforma al contrato interno `id`, `title`, `game_name`, `author` y `started_at`.
+
+Política actual:
+
+- un timeout de detección lanza `VkCheckTimeout` y reintenta inmediatamente;
+- otros errores esperan `VK_REFRESH` antes de reintentar;
+- al detectar directo se inicia Streamlink con `--retry-streams`, `--retry-max`, `--retry-open`, segmentos paralelos y `--hls-live-restart`;
+- al terminar o fallar una grabación, el monitor vuelve a consultar el canal.
+
+## Configuración
+
+Las variables públicas de ejemplo deben permanecer en `.env_example`; los valores reales solo en `.env`.
+
+```env
+VK_ENABLED=false
+VK_STREAM_URL=https://live.vkvideo.ru/nombre-del-canal
+VK_CHANNEL_NAME=nombre-estable
+VK_QUALITY=best
+VK_REFRESH=5
+VK_REQUEST_TIMEOUT=10
+VK_HLS_SEGMENTS_LIVE=3
+VK_START_RETRY_DELAY=2
+VK_START_RETRY_MAX=5
+VK_OPEN_RETRY_ATTEMPTS=5
+VK_NOTIFICATIONS_ENABLED=false
+```
+
+Significado:
+
+| Variable | Función |
+|---|---|
+| `VK_ENABLED` | Activa el segundo monitor sin cambiar el flujo Twitch cuando está en `false`. |
+| `VK_STREAM_URL` | URL permanente HTTPS del canal VK Video Live. |
+| `VK_CHANNEL_NAME` | Nombre seguro y estable para rutas; si falta, se deriva de la URL. |
+| `VK_QUALITY` | Calidad solicitada a Streamlink, por ejemplo `best` o `1080p`. |
+| `VK_REFRESH` | Intervalo normal entre consultas offline o errores generales. |
+| `VK_REQUEST_TIMEOUT` | Timeout exclusivo para la consulta de estado VK. |
+| `VK_HLS_SEGMENTS_LIVE` | Segmentos HLS descargados en paralelo. |
+| `VK_START_RETRY_DELAY` | Espera usada por `--retry-streams`. |
+| `VK_START_RETRY_MAX` | Máximo de reintentos para encontrar el stream. |
+| `VK_OPEN_RETRY_ATTEMPTS` | Reintentos al abrir el CDN/HLS. |
+| `VK_NOTIFICATIONS_ENABLED` | Habilita eventos VK solo si Telegram global también está activo. |
+
+No copiar valores secretos al README, tests, logs o commits. `TWITCH_CLIENT_SECRET`, `TWITCH_OAUTH_PRIVATE` y `TELEGRAM_BOT_TOKEN` deben mantenerse privados.
+
+## Estructura de archivos
+
+Con `TWITCH_ROOT_PATH=/ruta/base`:
+
+```text
+/ruta/base/
+├── recorded/
+│   ├── <canal-twitch>/
+│   │   └── <grabaciones Twitch>.mp4
+│   └── vk/
+│       └── <canal-vk>/
+│           └── vk_<grabaciones VK>.mp4
+└── processed/
+    ├── <canal-twitch>/
+    │   └── <procesados Twitch>.mp4
+    └── vk/
+        └── <canal-vk>/
+            └── vk_<procesados VK>.mp4
+```
+
+Si se activan carpetas por stream, se conservan dentro de la raíz correspondiente a cada plataforma.
+
+La función existente de destino único protege todas las salidas:
+
+```text
+archivo.mp4
+archivo (1).mp4
+archivo (2).mp4
+```
+
+No eliminar el prefijo `vk_`: es una defensa adicional necesaria cuando ambas plataformas emiten el mismo contenido.
+
+## Procesamiento posterior
+
+Después de que Streamlink cierra el archivo:
+
+1. se valida que la grabación exista;
+2. se corrige el nombre definitivo y se evita cualquier colisión;
+3. FFmpeg crea el archivo procesado sin sobrescribir destinos existentes;
+4. se pueden iniciar compresión y archivado;
+5. Twitch puede iniciar además descarga de chat/VOD;
+6. VK omite explícitamente chat y VOD de Twitch.
+
+Antes de producción hay que confirmar en `run_ffmpeg_fix()` que la salida mantiene el faststart esperado y probar un archivo real de cada plataforma con `ffprobe`.
+
+## Notificaciones
+
+Todas las plantillas admiten:
+
+```text
+{platform}
+```
+
+Los valores esperados son `twitch` o `vk`. Las notificaciones VK requieren simultáneamente:
+
+```env
+TELEGRAM_NOTIFICATIONS_ENABLED=true
+VK_NOTIFICATIONS_ENABLED=true
+```
+
+Esto evita duplicar avisos durante el piloto. Los fallos de Telegram no deben bloquear la grabación.
+
+## Limpieza
+
+`cleanup-recorded.py` incorpora:
+
+```bash
+--include-vk
+--no-include-vk
+--vk-channel-name <canal>
+```
+
+Cuando VK está habilitado, la limpieza puede incluir:
+
+```text
+recorded/vk/<canal-vk>/
+processed/vk/<canal-vk>/
+```
+
+Antes de activar una limpieza real:
+
+1. ejecutar con `--dry-run`;
+2. comprobar la raíz y el canal calculados;
+3. confirmar la antigüedad configurada;
+4. verificar que nunca apunta a `recorded/vk/` o `processed/vk/` sin un canal válido;
+5. probar con Twitch y VK simultáneamente.
+
+## Flujo separado: subida al NAS y portadas
+
+`upload-lives.sh` toma MP4 ya terminados desde `/Users/gabriel/Lives/Upload`, deduce `AÑO/MM - MES` desde el prefijo `YYYYMMDD`, realiza un rsync reanudable a Piero y luego genera posters/previews remotos.
+
+Ejemplo:
+
+```bash
+./upload-lives.sh 20260904
+```
+
+Este script:
+
+- conserva el nombre final Twitch/VK y sus sufijos;
+- usa `--partial-dir=.rsync-partial`;
+- genera derivados solo después de completar rsync;
+- llama a `/home/piero/tools/generate-vod-posters.py` con prioridad baja;
+- no debe ejecutarse contra archivos que Streamlink o HandBrake todavía estén escribiendo.
+
+El diseño completo de posters vive en el repositorio web:
+
+```text
+/Users/gabriel/Developer/kala-apps/lolweapon-resubidos-web/docs/operations/vod-posters-plan.md
+```
+
+Todavía debe decidirse si `upload-lives.sh` seguirá siendo una herramienta manual o si su lógica se integrará automáticamente después del procesamiento/compresión. No duplicar dos subidas automáticas sobre el mismo archivo.
+
+## Pruebas existentes
+
+`test_vk_support.py` cubre actualmente 31 casos en cinco clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`):
+
+1. VK desactivado por defecto;
+2. derivación del nombre del canal y aislamiento de rutas;
+3. timeout VK independiente del timeout Twitch;
+4. reintento inmediato ante timeout;
+5. transformación de metadata de `streamlink --json`;
+6. comando VK sin autenticación Twitch y con reintentos;
+7. prefijo `vk_` en grabaciones y procesados;
+8. rechazo de esquema no-HTTPS y de host no permitido;
+9. exige nombre de canal resoluble (URL sin segmento → error);
+10. `VK_CHANNEL_NAME` malicioso saneado; `recorded_root`/`processed_root` no escapan de `recorded/vk` ni `processed/vk`;
+11. canal derivado desde cada host soportado (`live.vkvideo.ru`, `live.vkplay.ru`, `vkplay.live`);
+12. detección devuelve `None` en offline, JSON inválido, sin `streams` y sin metadata;
+13. `subprocess.TimeoutExpired` en detección eleva `VkCheckTimeout`;
+14. nombres VK aislados de una grabación Twitch homónima y colisiones sucesivas `(1)`, `(2)`;
+15. `start_post_stream_tasks` de VK no lanza thread aunque `--chat-download`/`--download-vod` estén activos (VK los fuerza a `false`);
+16. compresión HandBrake heredada usa el archivo `vk_` y escribe en la raíz de compresión;
+17. archivado heredado (`copy`) conserva el nombre `vk_` y no borra el procesado;
+18. `notifier.enabled` es `false` con solo Telegram global y `true` solo con `VK_NOTIFICATIONS_ENABLED` + token + chat;
+19. `notify_template` inyecta `{platform}` = `vk`/`twitch` según el recorder;
+20. `run_vk_monitor` captura una excepción inesperada, duerme `refresh` y reintenta;
+21. `cleanup-recorded.py --include-vk` con canal explícito limpia `recorded/vk/<canal>` y `processed/vk/<canal>` en `--dry-run`;
+22. `--include-vk` deriva el canal desde `VK_STREAM_URL`;
+23. `--no-include-vk` no toca ninguna ruta `vk/`;
+24. canal VK inseguro (`../evil`) aborta con código 1;
+25. `--include-vk` sin canal ni URL aborta con código 1;
+26. Twitch y VK grabando el mismo título concurrentemente (threads reales) terminan sin colisión, Twitch primero;
+27. lo mismo, VK terminando primero;
+28. un fallo de `run_ffmpeg_fix` preserva intacta la grabación original renombrada;
+29. una excepción no controlada en `_process_recording` se reporta por `background_processing_error` y no se propaga;
+30. `main()` con `VK_ENABLED=false` no crea ningún thread VK;
+31. `main()` con `VK_ENABLED=true` crea exactamente un thread daemon `vk-monitor-<canal>` además del flujo Twitch.
+
+Ejecución:
+
+```bash
+cd /Users/gabriel/Developer/kala-apps/kala-stream-downloader
+python3 -m unittest -v test_vk_support.py
+python3 -m py_compile kala-stream-download.py cleanup-recorded.py test_vk_support.py
+```
+
+## Pruebas que faltan antes de producción
+
+### Unitarias
+
+Todas las unitarias prioritarias de la Etapa 1 están cubiertas (ver lista de 25 casos arriba). Pendiente opcional:
+
+- recorte de rutas largas (`ensure_path_length`) con títulos VK extensos.
+- `cleanup-recorded.py`: el canal derivado de URL no pasa por `sanitize_name` (a diferencia de `channel_name_from_url` en el downloader); hoy solo lo protege el guard `Path(name).name != name`. Evaluar sanear también aquí.
+
+### Integración local controlada  ✅ (11 sep 2026, vía `test_vk_support.py`)
+
+- [x] `MainWiringTests`: con `--no-vk-enabled` no se crea ningún thread VK y `TwitchRecorder.run()` corre igual que antes; con `--vk-enabled` se crea exactamente un thread daemon `vk-monitor-<canal>` con `target=run_vk_monitor` además del flujo Twitch normal. Esto ejercita el cableado real de `main()`, no solo `VkRecorder` aislado.
+- [x] `ConcurrentIntegrationTests`: Twitch y VK graban el **mismo título/fecha** en threads reales simultáneos (streamlink/ffmpeg sustituidos por escritura de bytes instantánea, sin red). Se probaron ambos órdenes de finalización (Twitch primero y VK primero) en `test_twitch_finishing_first_does_not_collide_with_vk` / `test_vk_finishing_first_does_not_collide_with_twitch`.
+- [x] Confirmado sin colisión: 1 grabado + 1 procesado por plataforma, rutas aisladas (`processed/twitch-name/` vs `processed/vk/redbreake/`), prefijo `vk_` presente solo en VK, y el contenido de cada archivo corresponde a su propia plataforma (se verificó el contenido de bytes, no solo el nombre).
+- [x] `ProcessingResilienceTests`: un fallo de `run_ffmpeg_fix` no borra ni corrompe la grabación original (`recorded_file` renombrado permanece intacto, no se genera procesado); una excepción no controlada en `_process_recording` queda contenida por `process_recording` y se reporta vía `notify_template("background_processing_error", ...)` sin propagarse ni tumbar el thread que la invocó.
+- [ ] **Pendiente, requiere el servicio real corriendo** (no es simulable en `unittest`): matar el proceso (`SIGTERM`/`SIGKILL`) mientras hay tareas background activas y verificar qué queda en disco/qué se recupera al reiniciar. Se traslada como precondición explícita a la Etapa 3/4, con el supervisor ya en el bucle.
+- [x] Nombres con espacios y títulos iguales ya cubiertos (el título de prueba `"Misma Emision"` incluye espacio; ver también los tests de la Etapa 1 con tildes/paréntesis en `test_vk_names_isolate_from_twitch_and_resolve_collisions`).
+
+### Piloto real
+
+- ejecutar una emisión solo Twitch;
+- ejecutar una emisión solo VK mientras Twitch permanece offline;
+- ejecutar una emisión simultánea Twitch + VK;
+- provocar o simular un timeout VK y comprobar que Twitch continúa;
+- verificar audio, duración y decodificación con `ffprobe`;
+- verificar el resultado procesado y comprimido;
+- verificar archivado/OneDrive si está habilitado;
+- comprobar consumo de CPU, disco y red;
+- mantener el piloto con notificaciones VK desactivadas al inicio.
+
+## Riesgos conocidos y decisiones por revisar
+
+### 1. Ciclo de vida dependiente de Twitch
+
+VK corre como thread daemon y Twitch ocupa el thread principal. Si Twitch termina por un error fatal, el proceso completo puede salir y detener VK. Para el primer piloto puede aceptarse si el supervisor reinicia el servicio, pero la solución más robusta sería ejecutar ambos monitores bajo un coordinador común o como procesos supervisados independientes.
+
+No refactorizar esto antes del piloto sin una prueba que demuestre el problema: aumentaría el alcance y el riesgo sobre Twitch.
+
+### 2. Credenciales Twitch siguen siendo necesarias
+
+Aunque el usuario quiera grabar solo VK en una ocasión, el programa inicia también Twitch. La configuración y credenciales Twitch continúan siendo obligatorias. El sistema soporta “VK en directo mientras Twitch está offline”, pero todavía no un modo de proceso exclusivamente VK sin configuración Twitch.
+
+### 3. Threads daemon y tareas en background
+
+El monitor VK y los procesamientos son daemon. Un cierre del proceso puede dejarlos incompletos. La grabación original debería permanecer recuperable, pero hay que comprobar reanudación operativa y supervisión.
+
+### 4. Detección VK depende de Streamlink
+
+No se usa una API oficial propia de VK. Cambios del plugin `vkvideolive`, de la página o del CDN pueden romper la detección/grabación. Registrar la versión de Streamlink probada y no asumir compatibilidad indefinida.
+
+### 5. Metadata desigual
+
+VK puede entregar menos metadata o valores diferentes a Twitch. El código usa fallbacks, pero los títulos/categorías deben revisarse con directos reales.
+
+### 6. Recursos simultáneos
+
+Dos grabaciones, dos reparaciones FFmpeg o dos compresiones HandBrake pueden competir por CPU, disco y red. Medir antes de habilitar compresión simultánea en producción y limitar concurrencia si fuera necesario.
+
+### 7. Publicación automática aún no cerrada
+
+`upload-lives.sh` resuelve el flujo manual de rsync + posters, pero no está conectado automáticamente al final del downloader. Antes de hacerlo hay que decidir cuál archivo se publica: procesado normal, comprimido o copia de OneDrive, y asegurar ejecución exactamente una vez.
+
+## Plan de ejecución por etapas
+
+### Etapa 0 — preservar el estado actual
+
+- revisar `git status` y `git diff`;
+- no descartar cambios locales;
+- ejecutar pruebas actuales;
+- crear un commit exclusivo para soporte VK;
+- decidir si `upload-lives.sh` va en un segundo commit.
+
+Criterio de salida: implementación recuperable desde Git y working tree limpio o con cambios restantes identificados.
+
+### Etapa 1 — completar cobertura automatizada  ✅ (7 sep 2026)
+
+- [x] agregar las pruebas unitarias faltantes prioritarias;
+- [x] agregar tests de limpieza VK (`CleanupVkTests`);
+- [x] probar colisiones de nombres Twitch/VK y sucesivas;
+- [x] probar que las tareas exclusivas de Twitch no corren para VK;
+- [x] tests sin red real ni secretos (todo con `unittest.mock`).
+
+Criterio de salida: **cumplido**. `test_vk_support.py` (25 casos) verde y `py_compile` limpio. Regresiones de aislamiento de rutas y configuración detectables localmente.
+
+### Etapa 2 — validación de integración  ✅ (11 sep 2026, con una salvedad explícita)
+
+- [x] fijar y registrar versiones de Python, Streamlink, FFmpeg y HandBrakeCLI;
+- [x] ejecutar simulación Twitch/VK concurrente (threads reales, ambos órdenes de finalización);
+- [x] validar nombres, rutas y procesamiento (incluye contenido de bytes, no solo nombres);
+- [~] revisar comportamiento al apagar el proceso: cubierto a nivel de código (fallo de ffmpeg y excepción de background no destruyen la grabación original ni tumban el proceso); **matar el proceso real con tareas en vuelo queda pendiente para la Etapa 3/4**, no es simulable de forma representativa en `unittest`;
+- [x] confirmar que `VK_ENABLED=false` preserva el flujo anterior (`MainWiringTests`).
+
+Criterio de salida: **cumplido con una salvedad documentada**. Flujo completo reproducible sin un directo real; falta la prueba de terminación abrupta del proceso, que solo tiene sentido contra el servicio real.
+
+### Etapa 3 — piloto real controlado
+
+- habilitar VK en el `.env` local/operativo sin imprimirlo;
+- mantener `VK_NOTIFICATIONS_ENABLED=false` inicialmente;
+- observar detección y una grabación real;
+- validar el MP4 original y procesado;
+- probar posteriormente simultaneidad Twitch/VK;
+- documentar tiempos, tamaños, CPU y cualquier error.
+
+Criterio de salida: al menos un directo VK y uno simultáneo terminan con archivos reproducibles y sin afectar Twitch.
+
+### Etapa 4 — despliegue estable
+
+- actualizar el servicio/supervisor que ejecuta el downloader;
+- asegurar reinicio automático ante fallo fatal;
+- confirmar rutas persistentes y espacio libre;
+- habilitar notificaciones VK solo después del piloto;
+- actualizar versión y changelog si el repositorio los utiliza;
+- monitorear los primeros directos.
+
+Criterio de salida: proceso supervisado, observable y recuperable.
+
+### Etapa 5 — publicación automática al NAS
+
+- decidir el artefacto canónico a transferir;
+- ejecutar rsync únicamente cuando el archivo esté cerrado y estable;
+- preservar nombre completo y sufijos;
+- aplicar faststart antes de publicar si el archivo elegido aún no lo tiene;
+- generar portadas remotas solo después de rsync exitoso;
+- no borrar el origen por un fallo de rsync o posters;
+- implementar reintento idempotente y log claro;
+- evitar que Twitch y VK intenten publicar el mismo destino.
+
+Criterio de salida: un nuevo archivo llega al NAS con faststart y derivados sin intervención manual, sin sobrescrituras y con recuperación ante fallos.
+
+## Estrategia de commit sugerida
+
+Primero revisar que no haya cambios ajenos. Para el soporte VK:
+
+```bash
+git add \
+  .env_example \
+  README.md \
+  cleanup-recorded.py \
+  kala-stream-download.py \
+  telegram_templates/README.md \
+  test_vk_support.py \
+  docs/vk-multiplatform-recording-plan.md
+
+git diff --cached --check
+git diff --cached --stat
+git commit -m "feat: add optional VK live recording support"
+```
+
+Si se decide aislar publicación/portadas:
+
+```bash
+git add upload-lives.sh
+git diff --cached --check
+git commit -m "feat: automate VOD upload and poster generation"
+```
+
+El usuario ejecuta manualmente staging, commit, tags y push.
+
+## Rollback
+
+Rollback funcional inmediato, sin eliminar archivos:
+
+```env
+VK_ENABLED=false
+VK_NOTIFICATIONS_ENABLED=false
+```
+
+Reiniciar el proceso con esa configuración devuelve el comportamiento a Twitch únicamente.
+
+Rollback de código:
+
+1. revertir mediante un commit nuevo el commit de soporte VK;
+2. conservar grabaciones ya generadas;
+3. no borrar recursivamente `recorded/vk/` ni `processed/vk/`;
+4. revisar manualmente cualquier limpieza posterior.
+
+Nunca usar `git reset --hard` para esta operación y nunca eliminar `.env`.
+
+## Checklist para continuar con otra IA
+
+1. Leer este documento completo.
+2. Leer `README.md`, `.env_example`, `kala-stream-download.py`, `cleanup-recorded.py`, `test_vk_support.py` y `telegram_templates/README.md`.
+3. Ejecutar `git status --short` antes de editar: el soporte VK puede seguir sin commit.
+4. No imprimir ni modificar `.env` salvo petición explícita del usuario.
+5. Confirmar si el objetivo actual es grabación VK, despliegue, limpieza o publicación al NAS; son etapas distintas.
+6. Mantener `VK_ENABLED=false` como valor predeterminado.
+7. No eliminar aislamiento de rutas ni el prefijo `vk_`.
+8. No activar notificaciones VK sin confirmación.
+9. Probar primero sin red mediante mocks.
+10. Antes de un piloto real, acordar ventana, canal, espacio disponible y forma de detener/reiniciar el proceso.
+11. Tras cada etapa, actualizar “Estado actual” y registrar evidencia de pruebas.
+
+Prompt sugerido para continuar:
+
+```text
+Trabaja en /Users/gabriel/Developer/kala-apps/kala-stream-downloader.
+Lee docs/vk-multiplatform-recording-plan.md completo y revisa el working tree antes de editar. El soporte VK está implementado localmente pero puede seguir sin commit. No imprimas .env ni secretos. Mantén Twitch compatible, VK opcional por defecto, rutas aisladas y nombres sin sobrescritura. Indica el estado real de la etapa solicitada, ejecuta las pruebas proporcionales y actualiza el plan con la evidencia.
+```

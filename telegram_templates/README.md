@@ -2,6 +2,8 @@
 
 Cada archivo `.txt` en esta carpeta controla el texto de una notificación de Telegram.
 
+Todos los eventos admiten `{platform}` (`twitch` o `vk`). Las notificaciones VK se controlan con `VK_NOTIFICATIONS_ENABLED` y están desactivadas por defecto.
+
 Los placeholders disponibles dependen de cada template. Se escriben entre llaves, por ejemplo:
 
 ```text
@@ -78,7 +80,7 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `{archive_public_url}` | URL pública opcional configurada en `TWITCH_ARCHIVE_PUBLIC_URL`. |
 | `{archive_target}` | Ruta completa del archivo copiado o movido al destino de archivo. |
 | `{archive_target_name}` | Nombre del archivo copiado o movido al destino de archivo, sin ruta. |
-| `{channel}` | Canal de Twitch configurado en `TWITCH_USERNAME`. |
+| `{channel}` | Canal de Twitch o VK asociado al evento. |
 | `{chat_dir}` | Ruta completa de la carpeta donde se guardó el chat. |
 | `{chat_dir_name}` | Nombre de la carpeta donde se guardó el chat, sin ruta. |
 | `{compressed_target}` | Ruta completa del archivo comprimido generado por HandBrake. |
@@ -87,6 +89,7 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `{game_name}` | Categoría o juego informado por Twitch para el stream. |
 | `{log_file}` | Ruta completa del log generado por HandBrake. |
 | `{log_file_name}` | Nombre del archivo de log, sin ruta. |
+| `{platform}` | Plataforma que originó el evento: `twitch` o `vk`. |
 | `{processed_file}` | Ruta completa del video procesado por `ffmpeg`. |
 | `{processed_file_name}` | Nombre del video procesado, sin ruta. |
 | `{quality}` | Calidad configurada para `streamlink`, por ejemplo `best` o `1080p60`. |
