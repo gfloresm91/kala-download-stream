@@ -1,0 +1,5 @@
+✅ Subida a Piero completada ({platform}).
+
+Archivo: {piero_file_name}
+
+Link: {piero_public_url}

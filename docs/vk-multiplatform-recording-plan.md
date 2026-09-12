@@ -287,6 +287,15 @@ Tests agregados en `test_vk_support.py` (31 → 34 casos): agrupación activada,
 
 Pendiente que decida el usuario: si quiere reemplazar su renombrado manual `_vk` por el prefijo `vk_` que ya genera el código (ahorraría el paso manual), o mantenerlo como está.
 
+## Faststart garantizado y compresión condicionada por tamaño (11 sep 2026)
+
+Durante el piloto (Etapa 3), al revisar la publicación a Piero surgieron dos gaps reales, corregidos de inmediato por ser de bajo riesgo:
+
+1. **Faststart no garantizado sin compresión**: `run_ffmpeg_fix()` solo hacía `-c:v copy -c:a copy -start_at_zero -copyts`, sin `-movflags +faststart`. El faststart solo llegaba vía HandBrake (`Mp4HttpOptimize: true` en `Fast 1080p60.json`). Si algún día no se comprime, el procesado no tendría faststart garantizado. Se agregó `-movflags +faststart` a `run_ffmpeg_fix()`, aplica siempre, con o sin compresión, Twitch y VK.
+2. **`TWITCH_COMPRESS_MIN_SIZE_GB`** (nueva env var, default `0` = siempre comprime, sin cambio de comportamiento): si es mayor a `0`, `compress_processed_file()` omite HandBrake cuando el procesado pesa menos que el umbral. Aplica igual a Twitch y VK porque comparten el método heredado.
+
+Tests agregados (34 → 38 casos): faststart siempre presente en el comando ffmpeg; compresión omitida bajo el umbral; compresión procede en/por-sobre el umbral; comportamiento por defecto (umbral `0`) sin cambios.
+
 ## Flujo separado: subida al NAS y portadas
 
 `upload-lives.sh` toma MP4 ya terminados desde `/Users/gabriel/Lives/Upload`, deduce `AÑO/MM - MES` desde el prefijo `YYYYMMDD`, realiza un rsync reanudable a Piero y luego genera posters/previews remotos.
@@ -311,11 +320,93 @@ El diseño completo de posters vive en el repositorio web:
 /Users/gabriel/Developer/kala-apps/lolweapon-resubidos-web/docs/operations/vod-posters-plan.md
 ```
 
-Todavía debe decidirse si `upload-lives.sh` seguirá siendo una herramienta manual o si su lógica se integrará automáticamente después del procesamiento/compresión. No duplicar dos subidas automáticas sobre el mismo archivo.
+**Resuelto (11 sep 2026):** la Etapa 5 implementó la subida automática dentro del downloader (`PIERO_UPLOAD_ENABLED`, ver sección siguiente). `upload-lives.sh` se mantiene como herramienta manual para backfill de fechas viejas o reprocesos puntuales. Si `PIERO_UPLOAD_ENABLED=true`, no correr `upload-lives.sh` sobre los mismos directos para no duplicar la subida.
+
+## Etapa 5 implementada: subida automática a Piero (11 sep 2026)
+
+Decisiones confirmadas con el usuario antes de implementar:
+
+1. **Artefacto a subir**: depende del tamaño — si la compresión corrió y tuvo éxito, se sube el comprimido; si se omitió (deshabilitada, o bajo `TWITCH_COMPRESS_MIN_SIZE_GB`) o HandBrake falló, se sube el procesado sin comprimir.
+2. **Disparador**: dentro del downloader, automático, apenas se resuelve el artefacto final de cada directo — no un cron/script aparte.
+3. **Multi-parte**: solo se automatiza el contador `(N)` correlativo; el formato `(N-M)` con el total requiere un ajuste manual del usuario, porque el downloader no puede saber cuántas partes tendrá un directo hasta que termina.
+
+### Arquitectura
+
+- `PieroUploadManifest` (JSON en `PIERO_MANIFEST_PATH`, con lock de proceso): asigna el número de parte por clave `fecha|título saneado|plataforma`. Primera subida del día para esa clave → sin sufijo; repeticiones → ` (2)`, ` (3)`, etc. Nunca renombra una subida anterior.
+- `piero_display_name()`: arma `YYYYMMDD_Título.mp4` / `..._vk.mp4` / `...(N).mp4` / `...(N)_vk.mp4`, reutilizando `sanitize_name()`.
+- `compress_processed_file()` ahora acepta un callback `on_ready(Path)` que se dispara con el artefacto final correcto: inmediato si no hubo compresión, con el comprimido si HandBrake tuvo éxito, o con el procesado sin comprimir como respaldo si HandBrake falla (ya tiene faststart).
+- `upload_to_piero()` / `run_piero_upload()` / `_upload_to_piero()`: corren en un thread daemon aparte por subida. Hacen `ssh mkdir -p` en la carpeta `AÑO/MM - MES` (mismo criterio que `dated_archive_subfolder()`, reutilizado), `rsync -avh --partial --partial-dir=.rsync-partial`, y luego `ssh ... generate-vod-posters.py --missing-only`. Un fallo de portada se loguea como warning pero **no** se trata como fallo de subida (el archivo ya está en Piero); un fallo de `rsync`/`ssh` sí dispara `piero_upload_error` y no se llega a notificar éxito.
+- `get_piero_logger()`: logger dedicado (`PIERO_UPLOAD_LOG_PATH`, por defecto `logs/piero-upload.log`) con su propio `FileHandler` y `propagate=False`, para no mezclarse con `logs/kala-stream-downloader.log`. Responde al punto 1 planteado por el usuario ("no tengo dónde ver el progreso de la subida").
+- Todo el mecanismo aplica igual a Twitch y VK porque comparten `compress_processed_file()`/`_process_recording()`; el manifiesto los distingue por la clave de plataforma.
+
+### Config nueva
+
+```env
+PIERO_UPLOAD_ENABLED=false
+PIERO_SSH_ALIAS=piero
+PIERO_REMOTE_BASE_PATH=/archive/drive
+PIERO_POSTER_SCRIPT_PATH=/home/piero/tools/generate-vod-posters.py
+PIERO_UPLOAD_LOG_PATH=logs/piero-upload.log
+PIERO_MANIFEST_PATH=logs/piero-upload-manifest.json
+```
+
+Default `PIERO_UPLOAD_ENABLED=false`: no cambia nada del comportamiento existente hasta que se active explícitamente.
+
+### Notificaciones nuevas
+
+`piero_upload_done.txt` / `piero_upload_error.txt`, con placeholders `{platform}`, `{piero_file_name}`, `{piero_remote_dir}`, `{artifact_name}`, `{details}`. Documentadas en `telegram_templates/README.md`.
+
+### Tests agregados (38 → 57 casos)
+
+Cinco clases nuevas: `PieroNamingTests` (nomenclatura y manifiesto), `CompressionOnReadyTests` (el callback dispara con el artefacto correcto en los 4 escenarios: deshabilitada, bajo umbral, éxito, fallo de HandBrake), `PieroUploadTests` (ssh/rsync/poster mockeados, log dedicado, manejo de errores, artefacto faltante, aislamiento Twitch/VK del manifiesto), `PieroUploadIntegrationTests` (confirma que `_process_recording` elige el artefacto correcto extremo a extremo). Ningún test toca red real ni SSH real.
+
+### Pendiente antes de producción — resuelto (12 sep 2026)
+
+- [x] `ssh piero` real probado (no mockeado): conexión sin password (batch mode), usuario `piero`, `generate-vod-posters.py` existe.
+- [x] Confirmado el formato de argumento: `input` es posicional (archivo o directorio) y `DEFAULT_SOURCE_ROOT = /archive/drive`, igual al default de `PIERO_REMOTE_BASE_PATH`. La ruta completa que arma `_upload_to_piero()` es compatible tal cual, mismo patrón que `upload-lives.sh`.
+- [x] Confirmado con el usuario: **no** se agrega notificación de "compresión omitida por tamaño" (queda solo en el log principal).
+- Pendiente aún (no bloqueante, de infraestructura): verificar permisos de escritura del usuario del downloader sobre `PIERO_MANIFEST_PATH`/`PIERO_UPLOAD_LOG_PATH` bajo el LaunchAgent — se confirmará naturalmente en la primera subida real.
+
+### Ajustes tras feedback del usuario (12 sep 2026)
+
+1. **Nomenclatura (puntos 5.1/5.2 del usuario)**: confirmado — el nombre en Piero usa el título **saneado**, y se arma siempre desde `fecha+título` (nunca desde el nombre del archivo local), así que es idéntico suba el comprimido o el procesado sin comprimir: nunca lleva `_compressed` ni sufijos de ese estilo. Ya estaba implementado así; se agregó `test_display_name_never_leaks_the_compression_suffix` para dejarlo verificado explícitamente.
+2. **Notificación dedicada (punto 6)**: se agregó `TELEGRAM_NOTIFY_PIERO_UPLOAD` (default `true`), independiente de `TELEGRAM_NOTIFY_POST_TASKS`, para poder activar/desactivar solo el aviso de subida a Piero sin afectar chat/VOD/compresión/archivado — mismo patrón granular que ya usan `TELEGRAM_NOTIFY_LIVE`, `TELEGRAM_NOTIFY_PROCESSED`, etc. El error (`piero_upload_error`) sigue compartiendo `TELEGRAM_NOTIFY_ERRORS`, igual que el resto de errores de post-procesamiento (ninguno tiene toggle individual).
+
+Tests: 57 → 59 casos.
+
+### Link público directo al archivo (12 sep 2026)
+
+El usuario pidió reemplazar `{piero_remote_dir}` por una URL clickeable en `piero_upload_done.txt`. Se investigó antes de implementar, porque `upload-lives.sh` imprime `https://drive.kala-vods.com/posters/AÑO/MM - MES/` (galería de portadas del mes, hardcodeado en el script, no algo que el generador de portadas calcule y devuelva) y el usuario esperaba en realidad un link directo al archivo o carpeta del directo.
+
+Verificación real (no asumida):
+
+- El Caddy de Piero (revisado por archivo Y por su API de admin en `localhost:2019`, que muestra la config realmente cargada) **no sirve `drive.kala-vods.com`** — solo un file server genérico en :80. Ese dominio se sirve por otra vía (Cloudflare de por medio, `server: cloudflare` en las respuestas).
+- Navegando `https://drive.kala-vods.com/` en vivo se confirmó que expone **de solo lectura el árbol completo de `/archive/drive`**, no solo `/posters/`. Se ve `2019/` a `2026/`, `posters/`, `subs/`, con archivos reales navegables por HTTP, sin autenticación.
+- Esto confirmó también, con datos reales de producción, la nomenclatura ya vigente: sufijo `_vk` (no prefijo) y partes `(1-2)`/`(2-2)` — coincide exactamente con `piero_display_name()`.
+
+Implementación:
+
+- `piero_public_url(base_url, present_date, display_name)`: arma `BASE/AÑO/MM - MES/Archivo.mp4` reutilizando `dated_archive_subfolder()`, con `urllib.parse.quote()` para espacios y paréntesis. Sin llamadas de red adicionales.
+- Nueva config `PIERO_PUBLIC_BASE_URL` (default `https://drive.kala-vods.com`).
+- `piero_upload_done.txt` ahora muestra `Link: {piero_public_url}` en vez de `Carpeta: {piero_remote_dir}`. `{piero_remote_dir}` se sigue pasando a `notify_template()` por si se quiere usar en un template personalizado, solo que el default ya no lo muestra.
+
+Tests: 59 → 61 casos (`piero_public_url()` con espacios/paréntesis, y contra el patrón real verificado en vivo; el test de subida completa ahora también valida el kwarg `piero_public_url`).
+
+### Templates específicos por plataforma (12 sep 2026)
+
+El usuario notó que no existía ningún template propio de VK: todos los eventos renderizaban desde el mismo archivo genérico compartido con Twitch (`live.txt`, `recording_started.txt`, etc.), diferenciados solo por `{platform}` dentro del mismo texto — así que no se podía editar el mensaje de VK sin afectar también el de Twitch.
+
+Se agregó un mecanismo de override por prefijo: `TelegramTemplateRenderer.load_template()` ahora busca primero `<platform>_<evento>.txt` (ej. `vk_live.txt`) y si no existe cae al genérico `<evento>.txt`, y si tampoco existe usa el default embebido en el código. `notify_template()` pasa `platform=self.platform` al renderer para esto. Cero cambio de comportamiento para quien no cree archivos `vk_*.txt`.
+
+Se generaron los 17 templates `vk_*.txt` para los eventos que VK realmente puede disparar (mismo contenido que su versión Twitch por ahora, listos para editarse por separado): `startup`, `live`, `recording_started`, `recording_missing_file`, `streamlink_error`, `recording_done`, `stream_processing_error`, `background_processing_error`, `ffmpeg_error`, `processed`, `compression_started`, `compression_done`, `compression_error`, `archive_moved`, `archive_copied`, `piero_upload_done`, `piero_upload_error`. No se generaron para los eventos de chat/VOD ni `fatal_error`, porque el código de VK nunca los dispara (VK fuerza `chat_download=False`/`download_vod=False`, y `fatal_error` solo lo usa el manejador de excepción de Twitch en `main()`).
+
+Bug propio detectado y corregido en el camino: al cablear `platform` como parámetro explícito de `render()`, `notify_template()` seguía además metiendo `"platform"` dentro de `**values`, lo que producía `TypeError: multiple values for keyword argument 'platform'`. Se corrigió moviendo el `setdefault` de `platform` para las sustituciones dentro del propio `render()`, cubierto por los tests de este cambio y por los 61 casos preexistentes que siguieron pasando.
+
+Tests: 61 → 64 casos (override con y sin archivo `vk_*.txt` presente, y que los 17 archivos reales existen en el repo).
 
 ## Pruebas existentes
 
-`test_vk_support.py` cubre actualmente 34 casos en cinco clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`):
+`test_vk_support.py` cubre actualmente 59 casos en nueve clases (`VkSupportTests`, `CleanupVkTests`, `ConcurrentIntegrationTests`, `ProcessingResilienceTests`, `MainWiringTests`, `PieroNamingTests`, `CompressionOnReadyTests`, `PieroUploadTests`, `PieroUploadIntegrationTests`). Los primeros 38 casos están detallados arriba; los 21 restantes cubren la Etapa 5 (nomenclatura y manifiesto de Piero, el callback `on_ready` de compresión en sus 4 escenarios, ssh/rsync/poster mockeados con manejo de errores, el toggle dedicado de notificación, y la elección de artefacto extremo a extremo) — ver el detalle en la sección "Etapa 5 implementada" más arriba.
 
 1. VK desactivado por defecto;
 2. derivación del nombre del canal y aislamiento de rutas;
@@ -476,18 +567,19 @@ Criterio de salida: al menos un directo VK y uno simultáneo terminan con archiv
 
 Criterio de salida: proceso supervisado, observable y recuperable.
 
-### Etapa 5 — publicación automática al NAS
+### Etapa 5 — publicación automática al NAS  ✅ implementada (11 sep 2026), piloto real pendiente
 
-- decidir el artefacto canónico a transferir;
-- ejecutar rsync únicamente cuando el archivo esté cerrado y estable;
-- preservar nombre completo y sufijos;
-- aplicar faststart antes de publicar si el archivo elegido aún no lo tiene;
-- generar portadas remotas solo después de rsync exitoso;
-- no borrar el origen por un fallo de rsync o posters;
-- implementar reintento idempotente y log claro;
-- evitar que Twitch y VK intenten publicar el mismo destino.
+- [x] decidir el artefacto canónico a transferir (depende del tamaño: comprimido si corrió, procesado si no);
+- [x] ejecutar rsync únicamente cuando el archivo esté cerrado y estable (se dispara desde `on_ready`, después de que ffmpeg/HandBrake terminan);
+- [x] preservar nombre completo y sufijos (`piero_display_name()`, con `_vk` y `(N)`);
+- [x] aplicar faststart antes de publicar si el archivo elegido aún no lo tiene (ver la sección de faststart más arriba — ahora es incondicional);
+- [x] generar portadas remotas solo después de rsync exitoso;
+- [x] no borrar el origen por un fallo de rsync o posters (nunca se toca `processed_file`/`compressed_target`, solo se copian);
+- [x] log claro y dedicado (`PIERO_UPLOAD_LOG_PATH`);
+- [~] reintento idempotente: el manifiesto evita renombrar subidas previas, pero **no hay reintento automático** si `rsync`/`ssh` fallan — hoy solo notifica `piero_upload_error` y queda ahí. Si se quiere reintento automático, es trabajo adicional no incluido todavía;
+- [x] evitar que Twitch y VK intenten publicar el mismo destino (el manifiesto scopea por plataforma, y el sufijo `_vk` los distingue).
 
-Criterio de salida: un nuevo archivo llega al NAS con faststart y derivados sin intervención manual, sin sobrescrituras y con recuperación ante fallos.
+Criterio de salida: código y tests completos (cumplido). Falta la prueba con un `ssh piero` real y al menos una subida real de un directo antes de activar `PIERO_UPLOAD_ENABLED=true` en producción — eso corresponde a un piloto dedicado de esta etapa, separado del piloto Twitch/VK de la Etapa 3.
 
 ## Estrategia de commit sugerida
 

@@ -4,6 +4,12 @@ Cada archivo `.txt` en esta carpeta controla el texto de una notificación de Te
 
 Todos los eventos admiten `{platform}` (`twitch` o `vk`). Las notificaciones VK se controlan con `VK_NOTIFICATIONS_ENABLED` y están desactivadas por defecto.
 
+## Templates específicos por plataforma
+
+Cada evento tiene un template genérico (por ejemplo `live.txt`) que usan tanto Twitch como VK. Si quieres un texto distinto para VK sin tocar el de Twitch, crea un archivo con prefijo `vk_` (por ejemplo `vk_live.txt`): el script lo usa automáticamente en vez del genérico para ese evento, solo para VK. Si no existe el archivo `vk_*.txt`, sigue usando el genérico — no hace falta duplicar todos los templates, solo los que quieras personalizar.
+
+Esta carpeta ya trae un `vk_*.txt` por cada evento que VK puede disparar (editable de forma independiente a su versión Twitch). No se generaron para eventos exclusivos de Twitch (descarga de chat/VOD, `fatal_error`), porque VK nunca los dispara.
+
 Los placeholders disponibles dependen de cada template. Se escriben entre llaves, por ejemplo:
 
 ```text
@@ -42,6 +48,8 @@ Si necesitas escribir llaves literales en un mensaje, escápalas duplicándolas:
 | `post_stream_vod_not_found.txt` | Cuando no se encuentra VOD para tareas post-stream. | Sin placeholders |
 | `post_stream_vod_missing_id.txt` | Cuando el VOD obtenido no trae ID. | Sin placeholders |
 | `fatal_error.txt` | Cuando ocurre un error fatal del script. | `{channel}`, `{details}` |
+| `piero_upload_done.txt` | Cuando la subida a Piero (rsync) termina correctamente. | `{platform}`, `{piero_file_name}`, `{piero_remote_dir}`, `{piero_public_url}` |
+| `piero_upload_error.txt` | Cuando falla la subida a Piero (no cuando solo falla la portada). | `{platform}`, `{artifact_name}`, `{details}` |
 
 ## Placeholders usados actualmente
 
@@ -72,6 +80,8 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `post_stream_vod_not_found.txt` | Sin placeholders |
 | `post_stream_vod_missing_id.txt` | Sin placeholders |
 | `fatal_error.txt` | `{channel}`, `{details}` |
+| `piero_upload_done.txt` | `{platform}`, `{piero_file_name}`, `{piero_public_url}` |
+| `piero_upload_error.txt` | `{platform}`, `{artifact_name}`, `{details}` |
 
 ## Significado de placeholders
 
@@ -80,6 +90,7 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `{archive_public_url}` | URL pública opcional configurada en `TWITCH_ARCHIVE_PUBLIC_URL`. |
 | `{archive_target}` | Ruta completa del archivo copiado o movido al destino de archivo. |
 | `{archive_target_name}` | Nombre del archivo copiado o movido al destino de archivo, sin ruta. |
+| `{artifact_name}` | Nombre del artefacto (comprimido o procesado) que se intentó subir a Piero, sin ruta. |
 | `{channel}` | Canal de Twitch o VK asociado al evento. |
 | `{chat_dir}` | Ruta completa de la carpeta donde se guardó el chat. |
 | `{chat_dir_name}` | Nombre de la carpeta donde se guardó el chat, sin ruta. |
@@ -89,6 +100,9 @@ Esta tabla muestra los placeholders que están presentes hoy en los archivos `.t
 | `{game_name}` | Categoría o juego informado por Twitch para el stream. |
 | `{log_file}` | Ruta completa del log generado por HandBrake. |
 | `{log_file_name}` | Nombre del archivo de log, sin ruta. |
+| `{piero_file_name}` | Nombre final con el que el archivo quedó subido a Piero. |
+| `{piero_public_url}` | Link directo y público al archivo subido (`PIERO_PUBLIC_BASE_URL/AÑO/MM - MES/Archivo.mp4`, codificado para URL). |
+| `{piero_remote_dir}` | Carpeta remota en Piero donde quedó el archivo (`{PIERO_REMOTE_BASE_PATH}/AÑO/MM - MES`). Disponible aunque el template por defecto ya no la muestre. |
 | `{platform}` | Plataforma que originó el evento: `twitch` o `vk`. |
 | `{processed_file}` | Ruta completa del video procesado por `ffmpeg`. |
 | `{processed_file_name}` | Nombre del video procesado, sin ruta. |

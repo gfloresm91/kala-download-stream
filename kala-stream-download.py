@@ -7,6 +7,7 @@ import argparse
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,8 +16,8 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
-from urllib.parse import urlparse
+from typing import Callable, Optional
+from urllib.parse import quote, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -42,6 +43,69 @@ def dated_archive_subfolder(present_date: str) -> Path:
     year = present_date[:4]
     month = int(present_date[4:6])
     return Path(year) / f"{present_date[4:6]} - {SPANISH_MONTHS[month - 1]}"
+
+
+class PieroUploadManifest:
+    """Contador persistente de partes por (fecha, título, plataforma).
+
+    Solo numera hacia adelante: la primera subida de una combinación no
+    lleva sufijo de parte; la segunda en adelante recibe " (N)". No
+    renombra subidas anteriores ya hechas a Piero — ver la sección de
+    nomenclatura en docs/vk-multiplatform-recording-plan.md.
+    """
+
+    _lock = threading.Lock()
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def next_part_number(self, key: str) -> int:
+        with self._lock:
+            counts = self._read()
+            count = counts.get(key, 0) + 1
+            counts[key] = count
+            self._write(counts)
+            return count
+
+    def _read(self) -> dict:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _write(self, counts: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(counts, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def get_piero_logger(log_path: Path) -> logging.Logger:
+    logger = logging.getLogger(f"piero_upload:{log_path}")
+    if not logger.handlers:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(log_path)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+        )
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+    return logger
+
+
+def piero_display_name(
+    present_date: str, stream_title: str, platform: str, part_number: int
+) -> str:
+    base = sanitize_name(f"{present_date}_{stream_title}")
+    part_suffix = f" ({part_number})" if part_number > 1 else ""
+    platform_suffix = "_vk" if platform == "vk" else ""
+    return f"{base}{part_suffix}{platform_suffix}.mp4"
+
+
+def piero_public_url(base_url: str, present_date: str, display_name: str) -> str:
+    """Link directo al archivo, ya que drive.kala-vods.com expone el árbol
+    de /archive/drive completo de solo lectura (verificado el 11-sep-2026)."""
+    relative_path = f"{dated_archive_subfolder(present_date).as_posix()}/{display_name}"
+    return f"{base_url}/{quote(relative_path)}"
 
 
 DEFAULT_TELEGRAM_TEMPLATES = {
@@ -154,6 +218,16 @@ DEFAULT_TELEGRAM_TEMPLATES = {
         "Canal: {channel}\n"
         "Detalle: {details}"
     ),
+    "piero_upload_done": (
+        "Subida a Piero completada.\n"
+        "Archivo: {piero_file_name}\n"
+        "Link: {piero_public_url}"
+    ),
+    "piero_upload_error": (
+        "Error subiendo a Piero.\n"
+        "Archivo: {artifact_name}\n"
+        "Detalle: {details}"
+    ),
 }
 
 
@@ -170,8 +244,10 @@ class TelegramTemplateRenderer:
     def __init__(self, templates_path: Path | None) -> None:
         self.templates_path = templates_path
 
-    def render(self, name: str, **values: object) -> str:
-        template = self.load_template(name)
+    def render(self, name: str, *, platform: Optional[str] = None, **values: object) -> str:
+        template = self.load_template(name, platform=platform)
+        if platform is not None:
+            values.setdefault("platform", platform)
         safe_values = SafeTemplateValues(
             {key: str(value) for key, value in values.items()}
         )
@@ -186,20 +262,33 @@ class TelegramTemplateRenderer:
             )
             return template
 
-    def load_template(self, name: str) -> str:
-        if self.templates_path:
-            template_file = self.templates_path / f"{name}.txt"
-            if template_file.is_file():
-                try:
-                    return template_file.read_text(encoding="utf-8").strip()
-                except OSError as exc:
-                    logging.warning(
-                        "No se pudo leer template Telegram '%s': %s",
-                        template_file,
-                        exc,
-                    )
+    def load_template(self, name: str, *, platform: Optional[str] = None) -> str:
+        if platform:
+            override = self._read_template_file(f"{platform}_{name}")
+            if override is not None:
+                return override
+
+        generic = self._read_template_file(name)
+        if generic is not None:
+            return generic
 
         return DEFAULT_TELEGRAM_TEMPLATES[name]
+
+    def _read_template_file(self, name: str) -> Optional[str]:
+        if not self.templates_path:
+            return None
+
+        template_file = self.templates_path / f"{name}.txt"
+        if template_file.is_file():
+            try:
+                return template_file.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                logging.warning(
+                    "No se pudo leer template Telegram '%s': %s",
+                    template_file,
+                    exc,
+                )
+        return None
 
 
 @dataclass
@@ -219,10 +308,18 @@ class Config:
     compress_processed_preset_file: Path | None
     compress_processed_preset_name: str
     compress_processed_suffix: str
+    compress_min_size_bytes: int
     archive_processed_enabled: bool
     archive_processed_path: Path | None
     archive_processed_mode: str
     archive_group_by_date: bool
+    piero_upload_enabled: bool
+    piero_ssh_alias: str
+    piero_remote_base_path: str
+    piero_poster_script_path: str
+    piero_upload_log_path: Path
+    piero_manifest_path: Path
+    piero_public_base_url: str
     archive_public_url: str
     make_stream_folder: bool
     short_folder: bool
@@ -246,6 +343,7 @@ class Config:
     telegram_notify_processed: bool
     telegram_notify_post_tasks: bool
     telegram_notify_errors: bool
+    telegram_notify_piero_upload: bool
     telegram_templates_path: Path | None
     vk_enabled: bool
     vk_stream_url: str
@@ -322,6 +420,7 @@ class TwitchRecorder:
 
         self.recorded_root = self.cfg.root_path / "recorded" / self.cfg.username
         self.processed_root = self.cfg.root_path / "processed" / self.cfg.username
+        self.piero_manifest = PieroUploadManifest(cfg.piero_manifest_path)
 
     def run(self) -> None:
         self.validate_config()
@@ -419,8 +518,9 @@ class TwitchRecorder:
         errors_only: bool = False,
         **values: object,
     ) -> None:
-        values.setdefault("platform", self.platform)
-        message = self.template_renderer.render(template_name, **values)
+        message = self.template_renderer.render(
+            template_name, platform=self.platform, **values
+        )
         self.notify(message, errors_only=errors_only)
 
     def log_telegram_templates_path(self) -> None:
@@ -875,7 +975,12 @@ class TwitchRecorder:
                 processed_file=processed_file,
                 processed_file_name=processed_file.name,
             )
-        self.compress_processed_file(processed_file)
+        piero_on_ready = None
+        if self.cfg.piero_upload_enabled:
+            def piero_on_ready(artifact_path: Path) -> None:
+                self.upload_to_piero(artifact_path, present_date, stream_title)
+
+        self.compress_processed_file(processed_file, on_ready=piero_on_ready)
         self.archive_processed_file(processed_file, present_date)
         self.start_post_stream_tasks(
             processed_dir,
@@ -976,6 +1081,8 @@ class TwitchRecorder:
             "copy",
             "-start_at_zero",
             "-copyts",
+            "-movflags",
+            "+faststart",
             str(output_file),
         ]
         logging.debug("CMD: %s", " ".join(cmd))
@@ -1080,13 +1187,43 @@ class TwitchRecorder:
     def now_local(self) -> datetime:
         return datetime.now(ZoneInfo(self.cfg.timezone_name))
 
-    def compress_processed_file(self, processed_file: Path) -> None:
+    def compress_processed_file(
+        self,
+        processed_file: Path,
+        on_ready: Optional[Callable[[Path], None]] = None,
+    ) -> None:
+        """Comprime en background si corresponde.
+
+        `on_ready`, si se indica, recibe el artefacto final apenas se sabe
+        cuál es: el propio `processed_file` de inmediato si no hubo
+        compresión (deshabilitada o bajo el umbral de tamaño), o el archivo
+        comprimido una vez que HandBrake termina con éxito. Si HandBrake
+        falla, se usa `processed_file` como respaldo (ya tiene faststart).
+        """
         if (
             not self.cfg.compress_processed_enabled
             or not self.cfg.compress_processed_path
             or not self.cfg.compress_processed_preset_file
         ):
+            if on_ready:
+                on_ready(processed_file)
             return
+
+        if self.cfg.compress_min_size_bytes > 0:
+            try:
+                processed_size = processed_file.stat().st_size
+            except OSError:
+                processed_size = 0
+            if processed_size < self.cfg.compress_min_size_bytes:
+                logging.info(
+                    "Compresion omitida: %s (%.2f GB) no supera el umbral de %.2f GB",
+                    processed_file,
+                    processed_size / (1024 ** 3),
+                    self.cfg.compress_min_size_bytes / (1024 ** 3),
+                )
+                if on_ready:
+                    on_ready(processed_file)
+                return
 
         compress_root = self.cfg.compress_processed_path.expanduser().resolve()
         compress_root.mkdir(parents=True, exist_ok=True)
@@ -1120,7 +1257,9 @@ class TwitchRecorder:
             )
 
         should_watch_compression = (
-            self.cfg.telegram_notify_post_tasks or self.cfg.telegram_notify_errors
+            self.cfg.telegram_notify_post_tasks
+            or self.cfg.telegram_notify_errors
+            or on_ready is not None
         )
 
         if self.cfg.telegram_notify_post_tasks:
@@ -1135,7 +1274,7 @@ class TwitchRecorder:
         if should_watch_compression:
             worker = threading.Thread(
                 target=self.watch_compression_process,
-                args=(process, compressed_target, log_file),
+                args=(process, processed_file, compressed_target, log_file, on_ready),
                 daemon=True,
                 name=f"handbrake-{self.cfg.username}",
             )
@@ -1144,8 +1283,10 @@ class TwitchRecorder:
     def watch_compression_process(
         self,
         process: subprocess.Popen,
+        processed_file: Path,
         compressed_target: Path,
         log_file: Path,
+        on_ready: Optional[Callable[[Path], None]] = None,
     ) -> None:
         returncode = process.wait()
         if returncode == 0:
@@ -1155,6 +1296,8 @@ class TwitchRecorder:
                     compressed_target=compressed_target,
                     compressed_target_name=compressed_target.name,
                 )
+            if on_ready:
+                on_ready(compressed_target)
             return
 
         logging.warning("HandBrake terminó con código %s. Log: %s", returncode, log_file)
@@ -1165,6 +1308,10 @@ class TwitchRecorder:
             log_file_name=log_file.name,
             errors_only=True,
         )
+        if on_ready:
+            # HandBrake falló: el procesado sin comprimir ya tiene faststart,
+            # sigue siendo un artefacto válido para publicar.
+            on_ready(processed_file)
 
     def archive_processed_file(self, processed_file: Path, present_date: str) -> None:
         if not self.cfg.archive_processed_enabled or not self.cfg.archive_processed_path:
@@ -1203,6 +1350,104 @@ class TwitchRecorder:
                 archive_target=archive_target,
                 archive_target_name=archive_target.name,
                 archive_public_url=self.cfg.archive_public_url,
+            )
+
+    def build_piero_display_name(self, present_date: str, stream_title: str) -> str:
+        sanitized_title = sanitize_name(stream_title)
+        key = f"{present_date}|{sanitized_title}|{self.platform}"
+        part_number = self.piero_manifest.next_part_number(key)
+        return piero_display_name(present_date, stream_title, self.platform, part_number)
+
+    def upload_to_piero(
+        self, artifact_path: Path, present_date: str, stream_title: str
+    ) -> None:
+        if not self.cfg.piero_upload_enabled:
+            return
+
+        worker = threading.Thread(
+            target=self.run_piero_upload,
+            args=(artifact_path, present_date, stream_title),
+            daemon=True,
+            name=f"piero-upload-{self.cfg.username}",
+        )
+        worker.start()
+
+    def run_piero_upload(
+        self, artifact_path: Path, present_date: str, stream_title: str
+    ) -> None:
+        logger = get_piero_logger(self.cfg.piero_upload_log_path)
+        try:
+            self._upload_to_piero(artifact_path, present_date, stream_title, logger)
+        except Exception as exc:
+            logger.exception("Error subiendo a Piero: %s", exc)
+            self.notify_template(
+                "piero_upload_error",
+                artifact_name=artifact_path.name,
+                details=exc,
+                errors_only=True,
+            )
+
+    def _upload_to_piero(
+        self,
+        artifact_path: Path,
+        present_date: str,
+        stream_title: str,
+        logger: logging.Logger,
+    ) -> None:
+        if not artifact_path.is_file():
+            raise FileNotFoundError(f"No existe el artefacto a subir: {artifact_path}")
+
+        display_name = self.build_piero_display_name(present_date, stream_title)
+        remote_dir = (
+            f"{self.cfg.piero_remote_base_path}/"
+            f"{dated_archive_subfolder(present_date).as_posix()}"
+        )
+        remote_target = f"{remote_dir}/{display_name}"
+
+        logger.info(
+            "Subiendo %s -> %s:%s", artifact_path, self.cfg.piero_ssh_alias, remote_target
+        )
+
+        subprocess.run(
+            [
+                "ssh",
+                self.cfg.piero_ssh_alias,
+                f"mkdir -p {shlex.quote(remote_dir)}",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "rsync",
+                "-avh",
+                "--partial",
+                "--partial-dir=.rsync-partial",
+                str(artifact_path),
+                f"{self.cfg.piero_ssh_alias}:{remote_dir}/{display_name}",
+            ],
+            check=True,
+        )
+        logger.info("Subida completa: %s", remote_target)
+
+        poster_cmd = (
+            f"nice -n 15 ionice -c3 python3 {shlex.quote(self.cfg.piero_poster_script_path)} "
+            f"{shlex.quote(remote_target)} --missing-only"
+        )
+        try:
+            subprocess.run(["ssh", self.cfg.piero_ssh_alias, poster_cmd], check=True)
+            logger.info("Portada generada para %s", display_name)
+        except subprocess.CalledProcessError as exc:
+            # La subida ya está hecha; un fallo de portada no es un fallo de subida.
+            logger.warning("Subida OK pero fallo la generación de portada: %s", exc)
+
+        if self.cfg.telegram_notify_piero_upload:
+            self.notify_template(
+                "piero_upload_done",
+                piero_file_name=display_name,
+                piero_remote_dir=remote_dir,
+                piero_public_url=piero_public_url(
+                    self.cfg.piero_public_base_url, present_date, display_name
+                ),
             )
 
     def start_post_stream_tasks(
@@ -1693,6 +1938,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.getenv("TWITCH_COMPRESS_PROCESSED_SUFFIX", "_compressed"),
     )
     parser.add_argument(
+        "--compress-min-size-gb",
+        type=float,
+        default=env_float("TWITCH_COMPRESS_MIN_SIZE_GB", 0.0),
+        help="Si es mayor a 0, omite la compresión cuando el procesado pesa menos que este umbral en GB.",
+    )
+    parser.add_argument(
         "--archive-processed-enabled",
         action=argparse.BooleanOptionalAction,
         default=env_bool("TWITCH_ARCHIVE_PROCESSED_ENABLED", False),
@@ -1711,6 +1962,39 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=env_bool("TWITCH_ARCHIVE_GROUP_BY_DATE", False),
         help="Organiza el archivado en <archive-processed-path>/AÑO/MM - MES según la fecha del directo.",
+    )
+    parser.add_argument(
+        "--piero-upload-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("PIERO_UPLOAD_ENABLED", False),
+        help="Sube automáticamente el artefacto final (comprimido o procesado) al NAS de Piero.",
+    )
+    parser.add_argument(
+        "--piero-ssh-alias",
+        default=os.getenv("PIERO_SSH_ALIAS", "piero"),
+    )
+    parser.add_argument(
+        "--piero-remote-base-path",
+        default=os.getenv("PIERO_REMOTE_BASE_PATH", "/archive/drive"),
+    )
+    parser.add_argument(
+        "--piero-poster-script-path",
+        default=os.getenv("PIERO_POSTER_SCRIPT_PATH", "/home/piero/tools/generate-vod-posters.py"),
+    )
+    parser.add_argument(
+        "--piero-upload-log-path",
+        default=os.getenv("PIERO_UPLOAD_LOG_PATH", "logs/piero-upload.log"),
+        help="Log dedicado para la subida a Piero, separado del log principal del downloader.",
+    )
+    parser.add_argument(
+        "--piero-manifest-path",
+        default=os.getenv("PIERO_MANIFEST_PATH", "logs/piero-upload-manifest.json"),
+        help="Registro persistente usado para nombrar partes correlativas y evitar resubidas.",
+    )
+    parser.add_argument(
+        "--piero-public-base-url",
+        default=os.getenv("PIERO_PUBLIC_BASE_URL", "https://drive.kala-vods.com"),
+        help="Base pública para armar el link directo al archivo subido a Piero.",
     )
     parser.add_argument(
         "--archive-public-url",
@@ -1851,6 +2135,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=env_bool("TELEGRAM_NOTIFY_ERRORS", True),
     )
     parser.add_argument(
+        "--telegram-notify-piero-upload",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("TELEGRAM_NOTIFY_PIERO_UPLOAD", True),
+        help="Notifica cuando una subida a Piero termina correctamente.",
+    )
+    parser.add_argument(
         "--telegram-templates-path",
         default=os.getenv(
             "TELEGRAM_TEMPLATES_PATH",
@@ -1893,6 +2183,7 @@ def build_config(args: argparse.Namespace) -> Config:
         ),
         compress_processed_preset_name=args.compress_processed_preset_name,
         compress_processed_suffix=args.compress_processed_suffix,
+        compress_min_size_bytes=int(args.compress_min_size_gb * (1024 ** 3)),
         archive_processed_enabled=args.archive_processed_enabled,
         archive_processed_path=(
             Path(args.archive_processed_path).expanduser().resolve()
@@ -1901,6 +2192,13 @@ def build_config(args: argparse.Namespace) -> Config:
         ),
         archive_processed_mode=args.archive_processed_mode,
         archive_group_by_date=args.archive_group_by_date,
+        piero_upload_enabled=args.piero_upload_enabled,
+        piero_ssh_alias=args.piero_ssh_alias,
+        piero_remote_base_path=args.piero_remote_base_path.rstrip("/"),
+        piero_poster_script_path=args.piero_poster_script_path,
+        piero_upload_log_path=resolve_project_path(args.piero_upload_log_path),
+        piero_manifest_path=resolve_project_path(args.piero_manifest_path),
+        piero_public_base_url=args.piero_public_base_url.rstrip("/"),
         archive_public_url=args.archive_public_url,
         make_stream_folder=args.make_stream_folder,
         short_folder=args.short_folder,
@@ -1924,6 +2222,7 @@ def build_config(args: argparse.Namespace) -> Config:
         telegram_notify_processed=args.telegram_notify_processed,
         telegram_notify_post_tasks=args.telegram_notify_post_tasks,
         telegram_notify_errors=args.telegram_notify_errors,
+        telegram_notify_piero_upload=args.telegram_notify_piero_upload,
         telegram_templates_path=(
             resolve_project_path(args.telegram_templates_path)
             if args.telegram_templates_path

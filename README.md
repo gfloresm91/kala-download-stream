@@ -87,6 +87,7 @@ TWITCH_COMPRESS_PROCESSED_PATH=
 TWITCH_COMPRESS_PROCESSED_PRESET_FILE=
 TWITCH_COMPRESS_PROCESSED_PRESET_NAME=Fast 1080p60
 TWITCH_COMPRESS_PROCESSED_SUFFIX=_compressed
+TWITCH_COMPRESS_MIN_SIZE_GB=0
 
 TWITCH_ARCHIVE_PROCESSED_ENABLED=false
 TWITCH_ARCHIVE_PROCESSED_PATH=
@@ -114,6 +115,14 @@ VK_START_RETRY_MAX=5
 VK_OPEN_RETRY_ATTEMPTS=5
 VK_NOTIFICATIONS_ENABLED=false
 
+PIERO_UPLOAD_ENABLED=false
+PIERO_SSH_ALIAS=piero
+PIERO_REMOTE_BASE_PATH=/archive/drive
+PIERO_POSTER_SCRIPT_PATH=/home/piero/tools/generate-vod-posters.py
+PIERO_UPLOAD_LOG_PATH=logs/piero-upload.log
+PIERO_MANIFEST_PATH=logs/piero-upload-manifest.json
+PIERO_PUBLIC_BASE_URL=https://drive.kala-vods.com
+
 CLEANUP_STREAM_FILES_MIN_AGE_HOURS=24
 CLEANUP_STREAM_FILES_TARGETS=recorded,processed
 
@@ -128,6 +137,7 @@ TELEGRAM_NOTIFY_RECORDING_DONE=true
 TELEGRAM_NOTIFY_PROCESSED=true
 TELEGRAM_NOTIFY_POST_TASKS=true
 TELEGRAM_NOTIFY_ERRORS=true
+TELEGRAM_NOTIFY_PIERO_UPLOAD=true
 TELEGRAM_TEMPLATES_PATH=telegram_templates
 
 FFMPEG_BINARY=ffmpeg
@@ -267,6 +277,10 @@ Nombre del preset dentro del archivo JSON.
 
 Sufijo que se agrega al nombre del archivo comprimido. Por defecto: `_compressed`.
 
+`TWITCH_COMPRESS_MIN_SIZE_GB`
+
+Si es mayor a `0`, omite la compresión cuando el archivo procesado pesa menos que este umbral (en GB). Por defecto `0` (siempre comprime, comportamiento anterior). Aplica igual a grabaciones Twitch y VK. El archivo procesado ya sale con `faststart` aplicado (ver `run_ffmpeg_fix()`), así que aunque se omita la compresión, sigue siendo válido para publicar directamente.
+
 `TWITCH_ARCHIVE_PROCESSED_ENABLED`
 
 Si está en `true`, copia o mueve el archivo final procesado a una segunda carpeta.
@@ -370,6 +384,40 @@ Controlan los reintentos internos de Streamlink al comenzar una grabación VK. C
 
 Permite notificaciones Telegram para eventos VK. Por defecto es `false`, por lo que ningún evento o error VK genera mensajes. `TELEGRAM_NOTIFICATIONS_ENABLED` también debe estar activo para poder habilitarlas en el futuro.
 
+## Subida automática a Piero (NAS)
+
+`PIERO_UPLOAD_ENABLED`
+
+Si está en `true`, apenas termina de procesarse (y comprimirse, si aplica) un directo, el downloader sube automáticamente el artefacto final al NAS de Piero por `rsync` y dispara la generación de portadas en remoto. Por defecto es `false`: no cambia nada del comportamiento existente hasta que se active explícitamente.
+
+Qué archivo se sube: si la compresión corrió y tuvo éxito, se sube el comprimido; si la compresión está deshabilitada, se omitió por `TWITCH_COMPRESS_MIN_SIZE_GB`, o HandBrake falló, se sube el procesado sin comprimir (ya tiene `faststart` aplicado, ver más abajo).
+
+`PIERO_SSH_ALIAS`
+
+Alias SSH configurado para el NAS (por defecto `piero`, mismo alias que usa `upload-lives.sh`).
+
+`PIERO_REMOTE_BASE_PATH`
+
+Ruta base remota donde vive el archivo (por defecto `/archive/drive`). El downloader crea automáticamente la subcarpeta `AÑO/MM - MES` según la fecha del directo, con el mismo criterio que `TWITCH_ARCHIVE_GROUP_BY_DATE` usa para OneDrive.
+
+`PIERO_POSTER_SCRIPT_PATH`
+
+Ruta remota del generador de portadas (por defecto `/home/piero/tools/generate-vod-posters.py`). Se invoca con `--missing-only` después de que el `rsync` termina con éxito. Si la generación de portada falla, no se considera un fallo de subida: el archivo ya quedó en Piero.
+
+`PIERO_UPLOAD_LOG_PATH`
+
+Log dedicado para esta subida (por defecto `logs/piero-upload.log`), separado del log principal del downloader (`logs/kala-stream-downloader.log`), para poder seguir el progreso de la publicación sin mezclarla con la detección/grabación.
+
+`PIERO_MANIFEST_PATH`
+
+Archivo JSON (por defecto `logs/piero-upload-manifest.json`) que numera partes correlativas por fecha+título+plataforma. La primera subida de un directo no lleva sufijo de parte (`20260902_Titulo.mp4` / `20260902_Titulo_vk.mp4`); si el mismo título se repite el mismo día (por ejemplo, un corte y reconexión), la siguiente subida agrega `(2)`, `(3)`, etc. antes del sufijo `_vk` si corresponde. El downloader no puede saber de antemano cuántas partes tendrá un directo, así que no genera el formato `(N-M)`; si lo quieres así, ajusta el nombre a mano una vez que sepas el total.
+
+Nota operativa: `upload-lives.sh` sigue existiendo como herramienta manual (útil para reprocesar fechas viejas o backfill). Si activas `PIERO_UPLOAD_ENABLED`, evita correr `upload-lives.sh` sobre los mismos directos para no subirlos dos veces.
+
+`PIERO_PUBLIC_BASE_URL`
+
+Base pública usada para armar el link directo al archivo subido (`{piero_public_url}` en `piero_upload_done.txt`). Por defecto `https://drive.kala-vods.com`, que expone de solo lectura el árbol completo de `/archive/drive` (verificado el 11-sep-2026): el link final queda `PIERO_PUBLIC_BASE_URL/AÑO/MM - MES/NombreArchivo.mp4` con los espacios y paréntesis codificados para URL. No se hace ninguna llamada de red adicional para construir este link, se arma con el mismo criterio de carpeta por fecha que ya usa la subida.
+
 `CLEANUP_STREAM_FILES_MIN_AGE_HOURS`
 
 Antigüedad mínima en horas para que [cleanup-recorded.py](cleanup-recorded.py) borre archivos de streams. Por defecto: `24`.
@@ -422,7 +470,11 @@ Notifica tareas secundarias completadas, como chat descargado, VOD descargado, c
 
 `TELEGRAM_NOTIFY_ERRORS`
 
-Notifica errores fatales o fallos relevantes, aunque el script pueda seguir monitoreando. Algunos errores de chat, VOD o compresión se notifican con este flag aunque `TELEGRAM_NOTIFY_POST_TASKS=false`.
+Notifica errores fatales o fallos relevantes, aunque el script pueda seguir monitoreando. Algunos errores de chat, VOD o compresión se notifican con este flag aunque `TELEGRAM_NOTIFY_POST_TASKS=false`. También controla `piero_upload_error` (un fallo de portada nunca dispara este error, solo un fallo real de `rsync`/`ssh`).
+
+`TELEGRAM_NOTIFY_PIERO_UPLOAD`
+
+Notifica cuando una subida a Piero termina correctamente (`piero_upload_done`). Es independiente de `TELEGRAM_NOTIFY_POST_TASKS`, para poder activar o desactivar solo este aviso sin afectar chat/VOD/compresión/archivado. Por defecto `true`.
 
 `TELEGRAM_TEMPLATES_PATH`
 
